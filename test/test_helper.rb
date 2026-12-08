@@ -61,6 +61,48 @@ class MiniTest::Unit::TestCase
     skip "requires a Tuber server with recurring schedules" unless $tuber_schedules
   end
 
+  # Skips the current test unless the server takes put-batch, which it says
+  # by reporting max-put-batch in stats (tuberq/tuber#5). Until
+  # ghcr.io/tuberq/tuber:latest has it, these run only locally, against a
+  # server built from that branch.
+  def require_put_batch!
+    require_tuber!
+    if $tuber_put_batch.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        $tuber_put_batch = !client.connection.batch_limits[:max_put_batch].nil?
+      ensure
+        client.close
+      end
+    end
+    skip "requires a Tuber server with put-batch" unless $tuber_put_batch
+  end
+
+  # Makes +client+'s connection see the server's batch limits with
+  # +overrides+ applied: reads the real ones, stubs the read, and reconnects
+  # so they're read again. Returns the limits it will see.
+  #
+  # @example
+  #   override_batch_limits(@beanstalk, max_put_batch: nil) # put one job at a time
+  #
+  def override_batch_limits(client, **overrides)
+    conn = client.connection
+    limits = conn.batch_limits.merge(overrides)
+    conn.stubs(:_read_batch_limits).returns(limits)
+    conn.reconnect!
+    limits
+  end
+
+  # Fails the test if +client+ writes anything to its socket while the block
+  # runs. The suite's teardown talks to the server, so the check ends with it.
+  def assert_sends_nothing(client=nil)
+    socket = (client || @beanstalk).connection.connection
+    socket.expects(:write).never
+    yield
+  ensure
+    socket.unstub(:write) if socket
+  end
+
   # Records every command the client sends from now on, in order, while still
   # sending it. Returns the array the commands are appended to.
   #

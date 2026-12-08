@@ -206,6 +206,47 @@ Jobs are in one of three states:
 - **delay** — seconds to wait before the job becomes ready (default: 0)
 - **ttr** — time to run, seconds a worker has to finish the job (default: 120)
 
+#### Inserting many jobs
+
+`put_batch` takes `[body, options]` pairs, each as `put` takes them, and returns
+what `put` returns for each job:
+
+```ruby
+results = @tuber.tubes["emails"].put_batch([
+  ["body 1", { pri: 10 }],
+  ["body 2", { idp: "report-42" }],
+  ["body 3"],
+])
+# => [{status: "INSERTED", id: "41"}, {status: "INSERTED", id: "7", state: "READY"}, ...]
+```
+
+On a Tuber with `put-batch` (it reports `max-put-batch` in `stats`), the jobs go
+up to 1000 at a time in one command: one round trip, and on a server that
+fsyncs every write (`--sync-interval 0`), one fsync. Everywhere else
+(beanstalkd, Tuber up to 0.17) the gem sends one `put` per job. The results and
+errors are the same either way.
+
+The jobs are tried in order, and the first one the server refuses stops the
+call, so the jobs that got in are always the first ones. The refusal raises the
+error `put` would, and its `inserted` holds the results of the jobs before it:
+
+```ruby
+begin
+  @tube.put_batch(jobs)
+rescue Tuber::OutOfStorageError, Tuber::OutOfMemoryError => e
+  retry_later(jobs.drop(e.inserted.size)) # the refused job and the ones never tried
+end
+```
+
+- A draining server is waited on and the refused job resent, as for `put`.
+- A body over the server's `max-job-size` raises `Tuber::JobTooBigError` naming
+  it, before any job is sent.
+- If the connection drops, the socket error is raised and nothing is resent, as
+  for `put`: the last chunk sent may or may not have got in. Jobs with `idp:`
+  keys can safely be sent again whole.
+- Each job is a pair even without options (`["body"]`): a Hash can't stand for a
+  job, because bodies can be Hashes too.
+
 #### Reserving and processing jobs
 
 ```ruby
@@ -347,6 +388,9 @@ jobs.each do |job|
   job.delete
 end
 ```
+
+A count over the server's limit (`max-reserve-batch` in `stats`, or 1000 on a
+Tuber that doesn't report it) asks for that many instead.
 
 By default `reserve_batch` is non-blocking — it returns whatever is ready
 immediately, possibly an empty array. Pass a timeout (in seconds) to long-poll
@@ -577,7 +621,12 @@ end
 | Tuber::TimedOutError      | Reserve timed out. |
 | Tuber::JobNotReserved     | Action requires a reserved job. |
 | Tuber::OutOfStorageError  | A persistent Tuber's disk budget (`--max-storage-bytes`) is spent. |
+| Tuber::JobTooBigError     | A body is over the server's `max-job-size`. |
 | Tuber::ScheduleSyncError  | Tuber refused a schedule sync; see Recurring Schedules. |
+
+An error raised by `put_batch` carries `inserted`, the results of the jobs that
+got in before the refusal (see Inserting many jobs). It is nil on an error from
+any other call.
 
 See the [Tuber protocol](https://github.com/tuberq/tuber/blob/main/docs/protocol.md) (a superset of the [beanstalk protocol](https://github.com/beanstalkd/beanstalkd/blob/master/doc/protocol.txt)) for additional error types.
 
