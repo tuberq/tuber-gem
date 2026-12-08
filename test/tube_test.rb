@@ -34,6 +34,32 @@ describe Tuber::Tube do
       assert_equal '{"foo":"bar"}', @tube.peek(:ready).body
     end
 
+    it "refuses a tag value that would run as commands, sending nothing" do
+      bystander = @tube.put("bystander")[:id]
+      sent = record_commands
+
+      err = assert_raises(ArgumentError) { @tube.put "xyz", idp: "x\r\nAAA\r\ndelete #{bystander}" }
+      assert_match(/invalid idp: key/, err.message)
+      assert_raises(ArgumentError) { @tube.put "xyz", con: ["db", "3\r\ndelete #{bystander}"] }
+      assert_raises(ArgumentError) { @tube.put "xyz", pri: "1 0 60 3\r\ndelete #{bystander}\r\nput 1" }
+
+      assert_empty sent
+      assert_equal "bystander", @beanstalk.jobs.find(bystander).body
+    end
+
+    it "refuses whatever tuber would refuse in a tag, sending nothing" do
+      sent = record_commands
+      [
+        { idp: "two words" }, { idp: "" }, { idp: "-dash-first" }, { idp: "a" * 201 }, { idp: "a:b" },
+        { idp: "café" }, { idp: ["k", -1] }, { idp: ["k", 1, 2] }, { con: ["db", 0] }, { con: "" },
+        { grp: "tab\tbed" }, { aft: "new\nline" }, { grp: "self", aft: "self" },
+        { pri: -1 }, { delay: 1.5 }, { ttr: 2**32 }, { ttr: "" },
+      ].each do |options|
+        assert_raises(ArgumentError, options.inspect) { @tube.put "body", options }
+      end
+      assert_empty sent
+    end
+
     after do
       Tuber::Connection.any_instance.unstub(:transmit)
       Tuber.configure.job_serializer = lambda { |b| b }
@@ -181,6 +207,20 @@ describe Tuber::Tube do
     it "should send plain put without tags" do
       @connection.expects(:transmit).with("put 65536 0 120 4\r\ndata").returns({status: "INSERTED", id: "1"})
       @tube.put "data"
+    end
+
+    it "takes every key tuber takes" do
+      long = "k" * 200
+      @connection.expects(:transmit)
+                 .with("put 65536 0 120 4 idp:Az09+/;.$_()-x:0 con:#{long} grp:sym aft:42\r\ndata")
+                 .returns({status: "INSERTED", id: "1"})
+      @tube.put "data", idp: ["Az09+/;.$_()-x", 0], con: long, grp: :sym, aft: 42
+    end
+
+    it "takes numbers as anything that prints as a whole number" do
+      duration = Struct.new(:seconds) { def to_s; seconds.to_s; end } # like ActiveSupport::Duration
+      @connection.expects(:transmit).with("put 5 300 4294967295 4 con:db:2\r\ndata").returns({status: "INSERTED", id: "1"})
+      @tube.put "data", pri: "5", delay: duration.new(300), ttr: 2**32 - 1, con: ["db", "2"]
     end
   end # put with tuber tags
 

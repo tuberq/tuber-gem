@@ -206,6 +206,12 @@ Jobs are in one of three states:
 - **delay** — seconds to wait before the job becomes ready (default: 0)
 - **ttr** — time to run, seconds a worker has to finish the job (default: 120)
 
+On Tuber, `put` also takes `idp:`, `con:`, `grp:` and `aft:` (see below). Their
+keys are up to 200 bytes of letters, digits and `- + / ; . $ _ ( )`, not
+starting with `-`. `put` raises `ArgumentError` before sending anything for a
+key outside that, or for a `pri`, `delay` or `ttr` that isn't a whole number, so
+a key built from user input can't break the command line.
+
 #### Inserting many jobs
 
 `put_batch` takes `[body, options]` pairs, each as `put` takes them, and returns
@@ -241,6 +247,8 @@ end
 - A draining server is waited on and the refused job resent, as for `put`.
 - A body over the server's `max-job-size` raises `Tuber::JobTooBigError` naming
   it, before any job is sent.
+- A job with an option `put` would refuse raises `ArgumentError`, before any
+  job is sent.
 - If the connection drops, the socket error is raised and nothing is resent, as
   for `put`: the last chunk sent may or may not have got in. Jobs with `idp:`
   keys can safely be sent again whole.
@@ -294,24 +302,24 @@ The loop reserves a job, calls the matching handler, then: deletes on success, r
 
 ### Job Dependencies (Tuber only)
 
-When using [Tuber](https://github.com/tuberq/tuber), you can group related jobs and chain dependent work using `group:` and `after:` options on `put`. After-jobs are held until every job in the group they depend on has been deleted:
+When using [Tuber](https://github.com/tuberq/tuber), you can group related jobs and chain dependent work using the `grp:` (group) and `aft:` (after) options on `put`. After-jobs are held until every job in the group they depend on has been deleted:
 
 ```ruby
 # Fan-out: enqueue grouped work
-@tube.put "import-row-1", group: "import"
-@tube.put "import-row-2", group: "import"
+@tube.put "import-row-1", grp: "import"
+@tube.put "import-row-2", grp: "import"
 
 # Fan-in: this job waits until all "import" jobs are deleted
-@tube.put "send-summary", after: "import"
+@tube.put "send-summary", aft: "import"
 ```
 
-Chain stages together by combining `after:` and `group:` on the same job to build a simple DAG pipeline:
+Chain stages together by combining `aft:` and `grp:` on the same job to build a simple DAG pipeline:
 
 ```ruby
-@tube.put "row-1", group: "extract"
-@tube.put "row-2", group: "extract"
-@tube.put "transform", after: "extract", group: "transform"
-@tube.put "load",      after: "transform"
+@tube.put "row-1", grp: "extract"
+@tube.put "row-2", grp: "extract"
+@tube.put "transform", aft: "extract", grp: "transform"
+@tube.put "load",      aft: "transform"
 ```
 
 Here `transform` waits for the extract group to finish, then becomes part of the `transform` group. `load` waits for `transform` to complete.
@@ -320,14 +328,14 @@ Buried jobs block group completion — kick them to let the group finish. Group 
 
 ### Unique Jobs / Idempotency (Tuber only)
 
-Prevent duplicate jobs with the `idempotency:` option. If a job with the same key already exists in the tube, the original job is returned instead of creating a duplicate:
+Prevent duplicate jobs with the `idp:` (idempotency key) option. If a job with the same key already exists in the tube, the original job's id is returned, with its state, instead of creating a duplicate:
 
 ```ruby
-@tube.put "send-report", idempotency: "daily-report"
-# => <Tuber::Job id=1 body="send-report">
+@tube.put "send-report", idp: "daily-report"
+# => {status: "INSERTED", id: "1"}
 
-@tube.put "send-report", idempotency: "daily-report"
-# => <Tuber::Job id=1 body="send-report">  (same job, no duplicate created)
+@tube.put "send-report", idp: "daily-report"
+# => {status: "INSERTED", id: "1", state: "READY"}  (same job, no duplicate created)
 ```
 
 The key is scoped to the tube and cleared when the job is deleted, so the same key can be reused afterwards.
@@ -335,7 +343,7 @@ The key is scoped to the tube and cleared when the job is deleted, so the same k
 Add a cooldown TTL to keep deduplicating for N seconds after deletion — useful for preventing rapid resubmission:
 
 ```ruby
-@tube.put "send-report", idempotency: "daily-report", idempotency_ttl: 300
+@tube.put "send-report", idp: ["daily-report", 300]
 ```
 
 ### Concurrency Keys (Tuber only)
@@ -344,16 +352,16 @@ Limit parallel processing of related jobs. When a job with a concurrency key is 
 
 ```ruby
 # Only one job per user can be processed at a time
-@tube.put "process-user-42", concurrency: "user-42"
-@tube.put "process-user-42-again", concurrency: "user-42"
+@tube.put "process-user-42", con: "user-42"
+@tube.put "process-user-42-again", con: "user-42"
 ```
 
 The second job won't be reserved until the first is deleted, released, or buried. Set a higher limit to allow N concurrent reservations:
 
 ```ruby
 # Allow up to 3 concurrent API jobs
-@tube.put "api-call-1", concurrency: "api", concurrency_limit: 3
-@tube.put "api-call-2", concurrency: "api", concurrency_limit: 3
+@tube.put "api-call-1", con: ["api", 3]
+@tube.put "api-call-2", con: ["api", 3]
 ```
 
 ### Weighted Tubes (Tuber only)

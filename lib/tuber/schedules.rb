@@ -36,7 +36,7 @@ class Tuber
     Entry = Struct.new(:name, :line, :body)
 
     # Owners, entry names and tubes follow the server's tube-name rules.
-    NAME = %r{\A[A-Za-z0-9+/;.$_()][A-Za-z0-9\-+/;.$_()]*\z}
+    NAME = Tube::KEY
 
     # @!attribute client
     #   @return [Tuber] returns the client instance
