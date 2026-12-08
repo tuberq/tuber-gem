@@ -6,17 +6,24 @@ beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for refer
 
 ## Unreleased
 
-A security fix: `put` checks its options before sending them. And many jobs in
-one call: `put_batch` sends them as Tuber's `put-batch`, up to 1000 jobs per
-command, or one `put` per job on servers without it.
+Many jobs in one call. `put_batch` sends them as Tuber's `put-batch`, up to
+1000 jobs per command, or one `put` per job on servers without it.
 
-* Fix command injection through `put`'s options. Their values went into the command line unchecked, so a key holding a CRLF ended the put early and the rest of it ran as commands on the connection. For example `idp: "x\r\nAAA\r\ndelete 1"`, an `idp:` key built from user input, deleted job 1. `put` now raises `ArgumentError` before sending anything for an `idp:`, `con:`, `grp:` or `aft:` key that tuber wouldn't take (up to 200 bytes of `A-Za-z0-9-+/;.$_()`, not starting with `-`), an `idp:` TTL or `con:` limit that isn't a whole number (a `con:` limit of at least 1), `grp:` equal to `aft:`, or a `pri`, `delay` or `ttr` that isn't a whole number up to 2^32-1. Every value tuber accepted still passes, including numbers given as Strings or `ActiveSupport::Duration`s. Recurring schedules get the same checks for their tags. `put_batch` gets the same checks, so a bad key fails before any job is sent, rather than getting its whole chunk refused with no word on which job was at fault.
-* Fix the README's examples for job dependencies, idempotency and concurrency keys. They used `group:`, `after:`, `idempotency:`, `idempotency_ttl:`, `concurrency:` and `concurrency_limit:`, which `put` has never read: it ignored them, and the job went in without the tag. The options are `grp:`, `aft:`, `idp:` (or `idp: [key, ttl]`) and `con:` (or `con: [key, limit]`).
 * Add `Tube#put_batch(jobs)`, taking `[body, options]` pairs and returning what `put` returns for each job, `state:` included for an `idp:` duplicate. On a Tuber with `put-batch` (tuberq/tuber#5), a chunk of up to 1000 jobs or 16 MiB is one round trip and, at `--sync-interval 0`, one fsync. On beanstalkd and Tuber up to 0.17 it sends one `put` per job. Results and errors are the same on every server. (#10)
 * A refused job stops `put_batch`: the jobs before it got in, and the rest weren't tried. It raises the error `put` would, with the new `UnexpectedResponse#inserted` holding the results of the jobs that got in, so `rescue Tuber::OutOfStorageError` covers `put` and `put_batch` alike. `inserted` is nil on an error from any other call. A body over the server's `max-job-size` raises `JobTooBigError` before any job is sent. A draining server is waited on and the refused job resent, as for `put`. After a dropped connection nothing is resent.
 * Add `Connection#batch_limits`: the server's `max-put-batch`, `max-put-batch-bytes`, `max-reserve-batch`, `max-delete-batch` and `max-job-size`, read from `stats` on the first batch call on a socket and again after a reconnect. `put-batch` is sent only to a server that reports `max-put-batch`: beanstalkd would read its jobs as commands.
 * `reserve_batch(count)` asks for at most the server's `max-reserve-batch` (1000 when not reported), returning up to `count` jobs as it promises, instead of `BAD_FORMAT` for a count over the limit.
 * `delete_batch(ids)` sends ids in chunks of the server's `max-delete-batch` (1000 when not reported) and adds up the counts, instead of `BAD_FORMAT` past 1000 ids. Each chunk is atomic; a call past the limit is several. `delete_batch([])` returns zero counts without sending anything, instead of `BAD_FORMAT`.
+* `put_batch` checks each job's options as `put` does (0.10.1), before any job is sent, so a bad key raises `ArgumentError` naming it rather than getting its whole chunk refused.
+
+## 0.10.1 (December 8 2026)
+
+A security fix: `put` checks its options before sending them. Upgrade if any
+of `put`'s options can come from user input, such as an `idp:` key built from a
+request parameter.
+
+* Fix command injection through `put`'s options. Their values went into the command line unchecked, so a key holding a CRLF ended the put early and the rest of it ran as commands on the connection. For example `idp: "x\r\nAAA\r\ndelete 1"`, an `idp:` key built from user input, deleted job 1. `put` now raises `ArgumentError` before sending anything for an `idp:`, `con:`, `grp:` or `aft:` key that tuber wouldn't take (up to 200 bytes of `A-Za-z0-9-+/;.$_()`, not starting with `-`), an `idp:` TTL or `con:` limit that isn't a whole number (a `con:` limit of at least 1), `grp:` equal to `aft:`, or a `pri`, `delay` or `ttr` that isn't a whole number up to 2^32-1. Every value tuber accepted still passes, including numbers given as Strings or `ActiveSupport::Duration`s. Recurring schedules get the same checks for their tags.
+* Fix the README's examples for job dependencies, idempotency and concurrency keys. They used `group:`, `after:`, `idempotency:`, `idempotency_ttl:`, `concurrency:` and `concurrency_limit:`, which `put` has never read: it ignored them, and the job went in without the tag. The options are `grp:`, `aft:`, `idp:` (or `idp: [key, ttl]`) and `con:` (or `con: [key, limit]`).
 
 ## 0.10.0 (December 8 2026)
 
