@@ -4,7 +4,7 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
-## Unreleased
+## 0.11.0 (December 8 2026)
 
 Many jobs in one call. `put_batch` sends them as Tuber's `put-batch`, up to
 1000 jobs per command, or one `put` per job on servers without it.
