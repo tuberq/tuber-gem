@@ -57,7 +57,21 @@ class Tuber
     # error is re-raised so the caller decides. Everything else (reserve,
     # watch, stats, peek, ...) converges to the same state on a re-send and
     # keeps the transparent retry.
-    NON_IDEMPOTENT_COMMANDS = %w[put delete delete-batch release bury touch touch-all kick kick-job].freeze
+    NON_IDEMPOTENT_COMMANDS = %w[put put-batch delete delete-batch release bury touch touch-all kick kick-job].freeze
+
+    # Most jobs or ids a batch command takes on a server that doesn't report
+    # its own limit in stats: every Tuber with reserve-batch and delete-batch
+    # refuses more than 1000.
+    DEFAULT_BATCH_LIMIT = 1000
+
+    # The stats fields #batch_limits keeps, by the key it keeps each under.
+    BATCH_LIMIT_FIELDS = {
+      max_put_batch: 'max-put-batch',
+      max_put_batch_bytes: 'max-put-batch-bytes',
+      max_reserve_batch: 'max-reserve-batch',
+      max_delete_batch: 'max-delete-batch',
+      max_job_size: 'max-job-size',
+    }.freeze
 
     # Errno names that mean "the server is not reachable right now" during a
     # connect attempt. Every one of them is worth another try: a host coming
@@ -156,12 +170,17 @@ class Tuber
     # positive +timeout+ it long-polls, blocking until the first job arrives (up
     # to +timeout+ seconds) and then draining everything ready, up to +count+.
     #
+    # A +count+ over the server's max-reserve-batch (see #batch_limits) asks
+    # for that many instead, so the call returns up to +count+ jobs rather
+    # than BAD_FORMAT.
+    #
     # @param [Integer] count Maximum number of jobs to reserve
     # @param [Integer] timeout Seconds to long-poll for the first job (nil = non-blocking)
     # @return [Array<Hash>] Array of job hashes with :status, :id, :body keys
     # @raise [Tuber::DeadlineSoonError] A reserved job's TTR is about to expire
     #
     def reserve_batch(count, timeout = nil)
+      count = [count.to_i, batch_limits[:max_reserve_batch] || DEFAULT_BATCH_LIMIT].min
       _with_retry do
         @mutex.synchronize do
           _raise_not_connected! unless connection
@@ -192,25 +211,112 @@ class Tuber
       end
     end
 
-    # Deletes a batch of jobs atomically.
+    # Deletes a batch of jobs.
+    #
+    # The ids go in chunks of at most the server's max-delete-batch (see
+    # #batch_limits), one delete-batch each. A chunk is deleted atomically, but
+    # a call with more ids than that is several chunks: if one is refused, or
+    # the connection drops, the chunks before it stay deleted.
     #
     # @param [Array<Integer, String>] ids Job IDs to delete
-    # @return [Hash] with :deleted and :not_found counts
+    # @return [Hash] with :deleted and :not_found counts, added up over the chunks
     #
     def delete_batch(ids)
-      _with_retry(retransmit: false) do
+      totals = { deleted: 0, not_found: 0 }
+      return totals if ids.empty?
+
+      ids.each_slice(batch_limits[:max_delete_batch] || DEFAULT_BATCH_LIMIT) do |chunk|
+        counts = _delete_batch(chunk)
+        totals[:deleted] += counts[:deleted]
+        totals[:not_found] += counts[:not_found]
+      end
+      totals
+    end
+
+    # Puts +jobs+ into the used tube, in order. Tube#put_batch is the way in:
+    # it uses the tube, fills in the defaults and serialises the bodies.
+    #
+    # When the server reports max-put-batch (see #batch_limits), the jobs go
+    # as put-batch commands, in chunks under its limits. Otherwise, as on
+    # beanstalkd and tuber up to 0.17, they go as one put each. Either way the
+    # jobs are tried in order and the first refusal stops the call, so what
+    # got in is always the first jobs.
+    #
+    # @param [Array<Array(String, String)>] jobs [args, body] pairs: args as a
+    #   put takes them ("<pri> <delay> <ttr> <bytes> [tags]"), body serialised
+    # @return [Array<Hash>] one result per job, each what #transmit returns for a put
+    # @raise [Tuber::UnexpectedResponse] A job, or a whole chunk, was refused:
+    #   the error put would raise, its #inserted the results of the jobs before it
+    # @raise [Tuber::JobTooBigError] A body is over the server's max-job-size.
+    #   No job was sent.
+    # @api private Use Tube#put_batch
+    #
+    def put_batch(jobs)
+      results = []
+      return results if jobs.empty?
+
+      _refuse_oversized_jobs!(jobs, batch_limits[:max_job_size])
+      draining_tries = MAX_RETRIES
+      while results.size < jobs.size
+        limits = batch_limits
+        unless limits[:max_put_batch]
+          jobs.drop(results.size).each { |args, body| results << transmit(_put_command(args, body)) }
+          break
+        end
+
+        chunk = jobs[results.size, _put_batch_chunk_size(jobs, results.size, limits)]
+        sent = _put_batch_chunk(chunk, limits)
+        next unless sent # the socket changed after the limits were read: read them again
+
+        cmd, accepted, refusal = sent
+        results.concat(accepted)
+        next unless refusal
+
+        status = refusal[/\A\S*/]
+        raise _put_batch_error(status, cmd) unless status == 'DRAINING'
+
+        # A server that answers DRAINING took none of the chunk's jobs: the
+        # ones before the refusal can only be idp: duplicates. Wait and resend
+        # from the refused job, as #_with_retry does for a put.
+        draining_tries -= 1
+        if draining_tries.zero?
+          close
+          raise DrainingError.new(status, cmd)
+        end
+        sleep(DEFAULT_RETRY_INTERVAL)
+      end
+      results
+    rescue UnexpectedResponse => ex
+      ex.inserted = results
+      raise
+    end
+
+    # The server's limits for batch commands, from its stats: a frozen Hash
+    # with :max_put_batch, :max_put_batch_bytes, :max_reserve_batch,
+    # :max_delete_batch and :max_job_size, each nil when the server doesn't
+    # report it.
+    #
+    # Read once per socket, on the first call, and read again after a
+    # reconnect: the new socket may reach a different server. A server
+    # without :max_put_batch has no put-batch (beanstalkd, tuber up to 0.17),
+    # and must never be sent one: beanstalkd answers its first line
+    # UNKNOWN_COMMAND, then reads each job as a command.
+    #
+    # @return [Hash{Symbol => Integer, nil}]
+    # @example
+    #   @conn.batch_limits[:max_put_batch] # => 1000, or nil on beanstalkd
+    #
+    def batch_limits
+      socket, limits = @batch_limits
+      return limits if socket && socket.equal?(connection)
+
+      _with_retry do
         @mutex.synchronize do
           _raise_not_connected! unless connection
 
-          cmd = "delete-batch #{ids.join(' ')}"
-          _write(cmd + "\r\n")
-
-          res = connection.readline.chomp
-          status, deleted, not_found = res.split(/\s/)
-
-          raise UnexpectedResponse.from_status(status, cmd) unless status == "DELETED_BATCH"
-
-          { deleted: deleted.to_i, not_found: not_found.to_i }
+          limits = _read_batch_limits.freeze
+          @batch_limits = [connection, limits]
+          limits
         end
       end
     end
@@ -495,6 +601,157 @@ class Tuber
       frame << body.b << "\r\n" if body
       _write(frame)
       connection.readline.chomp
+    end
+
+    # Reads the server's stats and keeps the BATCH_LIMIT_FIELDS. Callers hold
+    # the mutex.
+    #
+    # @return [Hash{Symbol => Integer, nil}]
+    def _read_batch_limits
+      _write("stats\r\n")
+      stats = parse_response('stats', connection.readline)[:body]
+      stats = {} unless stats.is_a?(Hash)
+      BATCH_LIMIT_FIELDS.to_h do |key, field|
+        value = stats[field]
+        [key, value.is_a?(Integer) && value > 0 ? value : nil]
+      end
+    end
+
+    # One delete-batch of at most max-delete-batch ids.
+    #
+    # @return [Hash] with :deleted and :not_found counts
+    def _delete_batch(ids)
+      _with_retry(retransmit: false) do
+        @mutex.synchronize do
+          _raise_not_connected! unless connection
+
+          cmd = "delete-batch #{ids.join(' ')}"
+          _write(cmd + "\r\n")
+
+          res = connection.readline.chomp
+          status, deleted, not_found = res.split(/\s/)
+
+          raise UnexpectedResponse.from_status(status, cmd) unless status == "DELETED_BATCH"
+
+          { deleted: deleted.to_i, not_found: not_found.to_i }
+        end
+      end
+    end
+
+    # Raises before any job is sent when a body is over the server's
+    # max-job-size. Sent, it would get its whole put-batch chunk refused,
+    # the jobs before it included, and the reply couldn't say which job.
+    #
+    # @param [Array<Array(String, String)>] jobs [args, body] pairs
+    # @param [Integer, nil] max_job_size nil when the server doesn't say
+    # @raise [Tuber::JobTooBigError]
+    def _refuse_oversized_jobs!(jobs, max_job_size)
+      return unless max_job_size
+
+      jobs.each_with_index do |(_, body), index|
+        next if body.bytesize <= max_job_size
+
+        raise JobTooBigError.new('JOB_TOO_BIG', 'put-batch',
+          "job #{index} of the batch is #{body.bytesize} bytes, over the server's " \
+          "max-job-size of #{max_job_size}. No job was sent.")
+      end
+    end
+
+    # A put command for an [args, body] pair, kept binary so a body that isn't
+    # valid in the args' encoding can't break the interpolation.
+    def _put_command(args, body)
+      "put #{args}\r\n".b << body.b
+    end
+
+    # How many jobs from +start+ the next put-batch can take: at most
+    # max-put-batch, and at most max-put-batch-bytes of frame. Always at least
+    # one, so a job whose frame alone is over the bytes limit goes by itself
+    # and its refusal names it.
+    #
+    # @return [Integer]
+    def _put_batch_chunk_size(jobs, start, limits)
+      max_jobs = limits[:max_put_batch]
+      max_bytes = limits[:max_put_batch_bytes]
+      count = bytes = 0
+      (start...jobs.size).each do |index|
+        args, body = jobs[index]
+        job_bytes = _put_batch_job_bytes(args, body)
+        break if count == max_jobs || (count > 0 && max_bytes && bytes + job_bytes > max_bytes)
+
+        count += 1
+        bytes += job_bytes
+      end
+      count
+    end
+
+    # A job's share of a put-batch frame: its line and body, each with its CRLF.
+    def _put_batch_job_bytes(args, body)
+      args.bytesize + 2 + body.bytesize + 2
+    end
+
+    # Sends one put-batch of +chunk+ and reads its reply. Header and frame go
+    # in one write. Nothing is resent after a dropped connection: the server
+    # may have applied the chunk, and the reply saying so is gone.
+    #
+    # @param [Array<Array(String, String)>] chunk [args, body] pairs
+    # @param [Hash] limits The #batch_limits the chunk was cut to
+    # @return [Array(String, Array<Hash>, String), nil] the command sent, the
+    #   results of the jobs that got in, and the reply refusing the next one
+    #   (nil when every job got in). nil instead, sending nothing, when the
+    #   socket isn't the one +limits+ were read on: it may reach a server
+    #   that has no put-batch.
+    def _put_batch_chunk(chunk, limits)
+      _with_retry(retransmit: false) do
+        @mutex.synchronize do
+          _raise_not_connected! unless connection
+          socket, current = @batch_limits
+          return nil unless socket.equal?(connection) && current.equal?(limits)
+
+          frame_bytes = chunk.sum { |args, body| _put_batch_job_bytes(args, body) }
+          cmd = "put-batch #{chunk.size} #{frame_bytes}"
+          frame = String.new("#{cmd}\r\n", encoding: Encoding::BINARY, capacity: cmd.bytesize + 2 + frame_bytes)
+          chunk.each { |args, body| frame << args.b << "\r\n" << body.b << "\r\n" }
+          _write(frame)
+
+          header = connection.readline.chomp
+          status, count = header.split(' ', 2)
+          # A reply other than INSERTED_BATCH refuses the whole chunk: a
+          # BAD_FORMAT or JOB_TOO_BIG frame, or in strict mode an
+          # INTERNAL_ERROR for a failed fsync or WAL write, which takes every
+          # job in the chunk back. (An INTERNAL_ERROR inside INSERTED_BATCH is
+          # one job's, the jobs before it standing.)
+          return [cmd, [], header] unless status == 'INSERTED_BATCH'
+
+          count = Integer(count.to_s, exception: false)
+          unless count && count.between?(1, chunk.size)
+            close # the lines that follow can't be told apart from later replies
+            raise UnexpectedResponse.new(status, cmd, "put-batch of #{chunk.size} jobs was answered #{header.inspect}")
+          end
+
+          # One line per job tried. Every line but the last is INSERTED: the
+          # server stops at the first refusal. The last can be a refusal even
+          # when count is the chunk's size, so its status decides, not count.
+          lines = Array.new(count) { connection.readline.chomp }
+          refusal = lines.pop unless lines.last.start_with?('INSERTED ')
+          accepted = lines.map do |line|
+            unless line.start_with?('INSERTED ')
+              raise UnexpectedResponse.new(line[/\A\S*/], cmd, "put-batch reply has #{line.inspect} before its last line")
+            end
+            parse_response(cmd, line)
+          end
+          [cmd, accepted, refusal]
+        end
+      end
+    end
+
+    # The error a put would raise for +status+, for a refusal inside a
+    # put-batch reply or of the whole chunk.
+    #
+    # @return [Tuber::UnexpectedResponse]
+    def _put_batch_error(status, cmd)
+      return UnexpectedResponse.from_status(status, cmd) if UnexpectedResponse::ERROR_STATES.include?(status)
+
+      UnexpectedResponse.new(status, cmd)
     end
 
     # Wrapper method for capturing certain failures and retry the payload block

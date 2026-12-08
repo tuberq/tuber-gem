@@ -23,6 +23,19 @@ class Tuber
     #   @example @ex.cmd # => "stats-job 23"
     attr_reader :status, :cmd
 
+    # @!attribute inserted
+    #   @return [Array<Hash>, nil] for an error raised by Tube#put_batch, the
+    #     results of the jobs that got in before the refusal: always the
+    #     batch's first jobs, so +jobs.drop(error.inserted.size)+ is the refused
+    #     job and the ones never tried. nil for an error from any other call.
+    #   @example
+    #     rescue Tuber::OutOfStorageError => e
+    #       retry_later(jobs.drop(e.inserted.size)) if e.inserted
+    attr_reader :inserted
+
+    # @api private Set by Tube#put_batch.
+    attr_writer :inserted
+
     # Initialize unexpected response error
     #
     # @param [Tuber::UnexpectedResponse] status Unexpected response object

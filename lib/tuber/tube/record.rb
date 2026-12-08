@@ -53,19 +53,57 @@ class Tuber
     def put(body, options={})
       safe_use do
         serialized_body = config.job_serializer.call(body)
-
-        options = {
-          :pri   => config.default_put_pri,
-          :delay => config.default_put_delay,
-          :ttr   => config.default_put_ttr
-        }.merge(options)
-
-        cmd_options = "#{options[:pri]} #{options[:delay]} #{options[:ttr]} #{serialized_body.bytesize}"
-
-        tags = Tube.tags(options)
-        cmd_options = "#{cmd_options} #{tags.join(' ')}" if tags.any?
-        transmit("put #{cmd_options}\r\n#{serialized_body}")
+        transmit("put #{put_args(serialized_body, options)}\r\n#{serialized_body}")
       end
+    end
+
+    # Inserts many jobs onto the tube, in order.
+    #
+    # On a Tuber with put-batch they go a chunk at a time, up to 1000 jobs
+    # (or 16 MiB) per command, so a chunk costs one round trip and, on a
+    # strict-durability server, one fsync. Elsewhere (beanstalkd, tuber up to
+    # 0.17) the gem sends one put per job. Results and errors are the same on
+    # every server.
+    #
+    # Jobs are tried in order and the first refusal stops the call, so what
+    # got in is always the first jobs. The refusal raises the error #put
+    # would, with #inserted holding the results of the jobs before it: the
+    # rest are +jobs.drop(error.inserted.size)+. A DRAINING server is waited
+    # on and the refused job resent, as for #put.
+    #
+    # A dropped connection raises the socket error, as for #put, without
+    # resending: the last chunk sent may or may not have got in. Jobs with
+    # +idp:+ keys can be resent whole.
+    #
+    # @param [Array<Array>] jobs [body, options] pairs, each as #put takes
+    #   them; options may be left out. A Hash is not a pair: bodies can be
+    #   Hashes, so one couldn't be told from its options.
+    # @return [Array<Hash{Symbol => String}>] one result per job, each what
+    #   #put returns: +state: "READY"+ (or the original's state) for an +idp:+
+    #   duplicate. An empty list returns [] without sending anything.
+    # @raise [Tuber::UnexpectedResponse] The error #put would raise, e.g.
+    #   OutOfStorageError, with #inserted set
+    # @raise [Tuber::JobTooBigError] A body is over the server's max-job-size.
+    #   No job was sent, and #inserted is [].
+    # @raise [ArgumentError] A job isn't a [body, options] pair. Nothing was sent.
+    # @example
+    #   @tube.put_batch([["body 1", { pri: 10 }], ["body 2", { idp: "report-42" }], ["body 3"]])
+    #     # => [{status: "INSERTED", id: "41"}, {status: "INSERTED", id: "7", state: "READY"}, ...]
+    #
+    # @api public
+    def put_batch(jobs)
+      prepared = jobs.each_with_index.map do |job, index|
+        unless job.is_a?(Array) && (1..2).cover?(job.size) && (job[1].nil? || job[1].is_a?(Hash))
+          raise ArgumentError, "put_batch takes [body, options] pairs, but job #{index} is #{job.inspect[0, 100]}"
+        end
+
+        body, options = job
+        serialized_body = config.job_serializer.call(body)
+        [put_args(serialized_body, options || {}), serialized_body]
+      end
+      return [] if prepared.empty?
+
+      safe_use { client.connection.put_batch(prepared) }
     end
 
     # The tags a put carries for its :idp, :con, :grp and :aft options.
@@ -215,6 +253,24 @@ class Tuber
     alias :inspect :to_s
 
     protected
+
+    # The arguments of a put: "<pri> <delay> <ttr> <bytes> [tags]", with the
+    # configured defaults for the options not given.
+    #
+    # @param [String] serialized_body The body as it will be sent
+    # @param [Hash] options Put options, as for #put
+    # @return [String]
+    def put_args(serialized_body, options)
+      options = {
+        :pri   => config.default_put_pri,
+        :delay => config.default_put_delay,
+        :ttr   => config.default_put_ttr
+      }.merge(options)
+
+      args = "#{options[:pri]} #{options[:delay]} #{options[:ttr]} #{serialized_body.bytesize}"
+      tags = Tube.tags(options)
+      tags.any? ? "#{args} #{tags.join(' ')}" : args
+    end
 
     # Transmits a beanstalk command that requires this tube to be set as used.
     #
