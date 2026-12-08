@@ -19,8 +19,9 @@ class Tuber
   # * unknown, because the server doesn't report the fields (beanstalkd, or a
   #   Tuber older than them): every field is nil and +*_known?+ is false.
   #
-  # A fraction can pass 1.0: the used figures count what tuber holds back
-  # before refusing a put, so at 1.0 even an empty body is refused.
+  # A fraction can pass 1.0, because the used figures include what tuber
+  # holds back before refusing a put. At 1.0 every put is refused, except
+  # that the storage budget still takes an empty body until it passes 1.0.
   #
   # @example Hold back background work once either budget is 80% spent
   #   capacity = tuber.capacity
@@ -39,10 +40,11 @@ class Tuber
 
     # Reads the budgets from a `stats` reply body.
     #
-    # Mirrors tuber 0.16's memory_in_use and storage_limit_exceeded, as far
-    # as `stats` shows them. Two small things it doesn't: schedule bytes
-    # staged by a sync still in progress (memory), and the schedule files on
-    # disk (storage).
+    # Mirrors tuber's memory_in_use and storage_limit_exceeded (0.16 and
+    # 0.17), as far as `stats` shows them. It misses schedule bytes staged by
+    # a sync still in progress (memory) and, on tuber 0.16, the schedule
+    # files on disk (storage). Tuber 0.17 keeps schedules in the WAL, which
+    # binlog-total-bytes counts.
     #
     # @param [Hash{String => Object}] stats The parsed `stats` body
     # @return [Tuber::Capacity]

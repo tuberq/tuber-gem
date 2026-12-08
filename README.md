@@ -526,9 +526,9 @@ than the field). Then every field for it is nil and `memory_known?` /
 limited, so a `fraction &&` guard fails open on both.
 
 `storage_used` counts what tuber holds back before refusing a put (one WAL
-segment, and 64 bytes per body). So a fraction of 1.0 means even an empty body
-is refused, and a put is refused once its body is larger than
-`storage_limit - storage_used`. On a persistent server, job bodies are stored
+segment, and 64 bytes for the headers of the body being put). So a put is
+refused once its body is larger than `storage_limit - storage_used`: at a
+fraction of 1.0, any body that isn't empty. On a persistent server, job bodies are stored
 on disk, so the memory budget mostly tracks how many jobs there are, not how
 big they are.
 
