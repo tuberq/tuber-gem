@@ -206,6 +206,12 @@ Jobs are in one of three states:
 - **delay** — seconds to wait before the job becomes ready (default: 0)
 - **ttr** — time to run, seconds a worker has to finish the job (default: 120)
 
+On Tuber, `put` also takes `idp:`, `con:`, `grp:` and `aft:` (see below). Their
+keys are up to 200 bytes of letters, digits and `- + / ; . $ _ ( )`, not
+starting with `-`. `put` raises `ArgumentError` before sending anything for a
+key outside that, or for a `pri`, `delay` or `ttr` that isn't a whole number, so
+a key built from user input can't break the command line.
+
 #### Inserting many jobs
 
 `put_batch` takes `[body, options]` pairs, each as `put` takes them, and returns
@@ -241,6 +247,8 @@ end
 - A draining server is waited on and the refused job resent, as for `put`.
 - A body over the server's `max-job-size` raises `Tuber::JobTooBigError` naming
   it, before any job is sent.
+- A job with an option `put` would refuse raises `ArgumentError`, before any
+  job is sent.
 - If the connection drops, the socket error is raised and nothing is resent, as
   for `put`: the last chunk sent may or may not have got in. Jobs with `idp:`
   keys can safely be sent again whole.

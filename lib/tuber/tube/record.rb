@@ -45,16 +45,18 @@ class Tuber
     # @option options [String] grp group key for this job
     # @option options [String] aft after-group key (run after group completes)
     # @return [Hash{String => String, Number}] beanstalkd command response
+    # @raise [ArgumentError] An option tuber would refuse, or that would break
+    #   the command line: see Tube.tags and Tube.number. Nothing was sent.
     # @example
     #   @tube.put "data", pri: 1000, ttr: 10, delay: 5
     #   @tube.put "data", idp: "report", con: ["db", 3], grp: "batch-1", aft: "batch-0"
     #
     # @api public
     def put(body, options={})
-      safe_use do
-        serialized_body = config.job_serializer.call(body)
-        transmit("put #{put_args(serialized_body, options)}\r\n#{serialized_body}")
-      end
+      serialized_body = config.job_serializer.call(body)
+      # Built, and so checked, before anything is sent.
+      command = "put #{put_args(serialized_body, options)}\r\n#{serialized_body}"
+      safe_use { transmit(command) }
     end
 
     # Inserts many jobs onto the tube, in order.
@@ -85,7 +87,8 @@ class Tuber
     #   OutOfStorageError, with #inserted set
     # @raise [Tuber::JobTooBigError] A body is over the server's max-job-size.
     #   No job was sent, and #inserted is [].
-    # @raise [ArgumentError] A job isn't a [body, options] pair. Nothing was sent.
+    # @raise [ArgumentError] A job isn't a [body, options] pair, or has an
+    #   option #put would refuse. Nothing was sent.
     # @example
     #   @tube.put_batch([["body 1", { pri: 10 }], ["body 2", { idp: "report-42" }], ["body 3"]])
     #     # => [{status: "INSERTED", id: "41"}, {status: "INSERTED", id: "7", state: "READY"}, ...]
@@ -106,25 +109,90 @@ class Tuber
       safe_use { client.connection.put_batch(prepared) }
     end
 
+    # Keys for idp:, con:, grp: and aft: follow tuber's tube-name rules
+    # (is_valid_key in tuber's src/protocol.rs).
+    KEY = %r{\A[A-Za-z0-9+/;.$_()][A-Za-z0-9\-+/;.$_()]*\z}
+
+    # Longest key tuber takes, in bytes.
+    MAX_KEY_BYTES = 200
+
+    # Largest pri, delay, ttr, idp: TTL or con: limit: tuber and beanstalkd
+    # read each as an unsigned 32-bit number.
+    MAX_NUMBER = 2**32 - 1
+
     # The tags a put carries for its :idp, :con, :grp and :aft options.
     # Tuber::Schedules builds its entries' tags here too: every fire is a put
     # carrying them.
     #
+    # Each value is checked first, so nothing goes out that tuber would
+    # refuse or that would break the command line. A key holding a CRLF
+    # would otherwise end the put early, and the rest of the key would run
+    # as commands.
+    #
     # @param [Hash] options Put options, as for #put
     # @return [Array<String>] e.g. ["idp:report:300", "con:api"]
+    # @raise [ArgumentError] A value tuber would refuse
     # @api private
     def self.tags(options)
       tags = []
-      if options[:idp]
-        tags << (options[:idp].is_a?(Array) ? "idp:#{options[:idp].join(':')}" : "idp:#{options[:idp]}")
+      tags << keyed_tag(:idp, options[:idp], min: 0) if options[:idp]
+      tags << keyed_tag(:con, options[:con], min: 1) if options[:con]
+      tags << "grp:#{key(:grp, options[:grp])}" if options[:grp]
+      tags << "aft:#{key(:aft, options[:aft])}" if options[:aft]
+      if options[:grp] && options[:grp].to_s == options[:aft].to_s
+        raise ArgumentError, "grp: and aft: are both #{options[:grp].to_s.inspect}: " \
+                             "a job that waits for its own group would never run"
       end
-      if options[:con]
-        tags << (options[:con].is_a?(Array) ? "con:#{options[:con].join(':')}" : "con:#{options[:con]}")
-      end
-      tags << "grp:#{options[:grp]}" if options[:grp]
-      tags << "aft:#{options[:aft]}" if options[:aft]
       tags
     end
+
+    # A put's pri, delay or ttr, checked: digits only, at most MAX_NUMBER.
+    # Anything that prints as such passes, as before, e.g. an
+    # ActiveSupport::Duration.
+    #
+    # @param [Symbol] name The option, for the error message
+    # @param [Object] value Its value
+    # @return [String]
+    # @raise [ArgumentError] It isn't a whole number tuber would take
+    # @api private
+    def self.number(name, value)
+      text = value.to_s
+      return text if text.match?(/\A\d+\z/) && text.to_i <= MAX_NUMBER
+
+      raise ArgumentError, "invalid #{name}: #{value.inspect}: a whole number from 0 to #{MAX_NUMBER}"
+    end
+
+    # A key, checked against KEY and MAX_KEY_BYTES.
+    #
+    # @return [String]
+    # @raise [ArgumentError]
+    # @api private
+    def self.key(name, value)
+      text = value.to_s
+      return text if text.bytesize <= MAX_KEY_BYTES && text.match?(KEY)
+
+      raise ArgumentError, "invalid #{name}: key #{value.inspect}: up to #{MAX_KEY_BYTES} bytes of letters, " \
+                           "digits and - + / ; . $ _ ( ), not starting with -"
+    end
+
+    # An idp: or con: tag: a key, or a [key, n] pair with n at least +min+.
+    #
+    # @return [String]
+    # @raise [ArgumentError]
+    # @api private
+    def self.keyed_tag(name, value, min:)
+      return "#{name}:#{key(name, value)}" unless value.is_a?(Array)
+
+      unless value.size == 2
+        raise ArgumentError, "invalid #{name}: #{value.inspect}: a key, or a [key, #{name == :idp ? 'ttl' : 'limit'}] pair"
+      end
+      raw_key, n = value
+      n = number(name, n)
+      raise ArgumentError, "invalid #{name}: #{value.inspect}: the limit must be at least #{min}" if n.to_i < min
+
+      "#{name}:#{key(name, raw_key)}:#{n}"
+    end
+    private_class_method :keyed_tag
 
     # Peek at next job within this tube in given `state`.
     #
@@ -255,11 +323,14 @@ class Tuber
     protected
 
     # The arguments of a put: "<pri> <delay> <ttr> <bytes> [tags]", with the
-    # configured defaults for the options not given.
+    # configured defaults for the options not given, each value checked
+    # (Tube.number, Tube.tags).
     #
     # @param [String] serialized_body The body as it will be sent
     # @param [Hash] options Put options, as for #put
     # @return [String]
+    # @raise [ArgumentError] An option tuber would refuse, or that would break
+    #   the command line
     def put_args(serialized_body, options)
       options = {
         :pri   => config.default_put_pri,
@@ -267,7 +338,8 @@ class Tuber
         :ttr   => config.default_put_ttr
       }.merge(options)
 
-      args = "#{options[:pri]} #{options[:delay]} #{options[:ttr]} #{serialized_body.bytesize}"
+      numbers = %i[pri delay ttr].map { |name| Tube.number(name, options[name]) }
+      args = "#{numbers.join(' ')} #{serialized_body.bytesize}"
       tags = Tube.tags(options)
       tags.any? ? "#{args} #{tags.join(' ')}" : args
     end

@@ -74,6 +74,13 @@ describe "Tuber::Tube#put_batch" do
     end
   end
 
+  it "refuses a job with an option put would refuse, sending nothing" do
+    err = assert_sends_nothing do
+      assert_raises(ArgumentError) { @tube.put_batch([["fine"], ["xyz", { idp: "x\r\ndelete 1" }]]) }
+    end
+    assert_match(/invalid idp: key/, err.message)
+  end
+
   it "refuses a body over max-job-size before sending any job" do
     max = @beanstalk.connection.batch_limits[:max_job_size]
     @beanstalk.tubes.use(@tube.name)
@@ -410,9 +417,16 @@ describe "Tuber::Tube#put_batch on a server with put-batch" do
     @tube.flush
   end
 
-  it "raises a fault inside the frame with none of that chunk in" do
-    err = assert_raises(Tuber::BadFormatError) { @tube.put_batch([["fine"], ["loop", { grp: "g", aft: "g" }]]) }
-    assert_equal [], err.inserted
-    assert_nil @tube.peek(:ready)
+  it "raises a refusal partway, with the jobs before it in" do
+    # A two-group cycle, which only the server can see. It refuses the job
+    # that closes it (tuber checks delayed jobs for one).
+    a, b = "gemtest.a#{rand(1 << 30)}", "gemtest.b#{rand(1 << 30)}"
+    err = assert_raises(Tuber::BadFormatError) do
+      @tube.put_batch([["fine"], ["in a", { grp: a, aft: b, delay: 5 }], ["in b", { grp: b, aft: a, delay: 5 }],
+                       ["untried"]])
+    end
+    assert_equal 2, err.inserted.size
+    assert_equal ["fine", "in a"], err.inserted.map { |r| @beanstalk.jobs.find(r[:id]).body }
+    assert_equal 1, @sent.grep(/\Aput-batch 4 /).size
   end
 end
