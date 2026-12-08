@@ -206,6 +206,12 @@ Jobs are in one of three states:
 - **delay** — seconds to wait before the job becomes ready (default: 0)
 - **ttr** — time to run, seconds a worker has to finish the job (default: 120)
 
+On Tuber, `put` also takes `idp:`, `con:`, `grp:` and `aft:` (see below). Their
+keys are up to 200 bytes of letters, digits and `- + / ; . $ _ ( )`, not
+starting with `-`. `put` raises `ArgumentError` before sending anything for a
+key outside that, or for a `pri`, `delay` or `ttr` that isn't a whole number, so
+a key built from user input can't break the command line.
+
 #### Reserving and processing jobs
 
 ```ruby
