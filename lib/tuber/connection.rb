@@ -716,8 +716,10 @@ class Tuber
           header = connection.readline.chomp
           status, count = header.split(' ', 2)
           # A reply other than INSERTED_BATCH refuses the whole chunk: a
-          # BAD_FORMAT or JOB_TOO_BIG frame, or INTERNAL_ERROR after a failed
-          # fsync, which takes the chunk's jobs back.
+          # BAD_FORMAT or JOB_TOO_BIG frame, or in strict mode an
+          # INTERNAL_ERROR for a failed fsync or WAL write, which takes every
+          # job in the chunk back. (An INTERNAL_ERROR inside INSERTED_BATCH is
+          # one job's, the jobs before it standing.)
           return [cmd, [], header] unless status == 'INSERTED_BATCH'
 
           count = Integer(count.to_s, exception: false)
