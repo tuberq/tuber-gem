@@ -4,6 +4,10 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+* Add `Tuber#capacity`: how full the server is against its two put budgets, memory (`--max-jobs-size`) and disk (`--max-storage-bytes`), from one `stats` round trip. It returns a `Tuber::Capacity` with `memory_used`, `memory_limit`, `storage_used` and `storage_limit` in bytes, plus `memory_fraction`, `storage_fraction` and `fraction` (the fuller of the two). Memory counts recurring schedules beside jobs. Storage counts the WAL segment and per-body overhead tuber holds back, so a fraction of 1.0 means puts are refused. An unset limit reads as unlimited (nil limit and fraction). A budget the server doesn't report (beanstalkd, an older Tuber) reads as unknown (all nil, `*_known?` false), not an error. See "Capacity" in the README.
+
 ## 0.9.0 (November 25 2026)
 
 A `process!` loop that respects its handler and talks to the server less. A

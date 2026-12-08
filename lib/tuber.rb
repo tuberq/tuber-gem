@@ -2,7 +2,7 @@
 
 require 'thread' unless defined?(Mutex)
 
-%w(version configuration errors connection tube job stats schedules).each do |f|
+%w(version configuration errors connection tube job stats schedules capacity).each do |f|
   require "tuber/#{f}"
 end
 
@@ -58,6 +58,21 @@ class Tuber
   # @api public
   def schedules
     @schedules ||= Schedules.new(self)
+  end
+
+  # How full the server is against its two put budgets, memory
+  # (`--max-jobs-size`) and disk (`--max-storage-bytes`), from one `stats`
+  # round trip. Nothing is cached: each call asks the server.
+  #
+  # On beanstalkd, or a Tuber that doesn't report a budget, that budget reads
+  # as unknown rather than raising.
+  #
+  # @return [Tuber::Capacity]
+  # @example
+  #  @tuber_instance.capacity.fraction # => 0.42, the fuller budget
+  # @api public
+  def capacity
+    Capacity.from_stats(connection.transmit('stats')[:body])
   end
 
   # Puts the server into drain mode, rejecting new puts.

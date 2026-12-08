@@ -489,6 +489,52 @@ covers spec syntax, daylight saving, catch-up and monitoring.
 @tuber.jobs[some_job_id].stats          # job stats
 ```
 
+### Capacity (Tuber only)
+
+Tuber refuses puts once one of two budgets is spent: memory (`--max-jobs-size`,
+`Tuber::OutOfMemoryError`) and, on a persistent server, disk
+(`--max-storage-bytes`, `Tuber::OutOfStorageError`). `capacity` reports how full
+each one is, from a single `stats` round trip:
+
+```ruby
+capacity = @tuber.capacity
+capacity.memory_used       # => 1_572_864 bytes: jobs plus recurring schedules
+capacity.memory_limit      # => 1_073_741_824
+capacity.storage_used      # => 31_457_344 bytes: WAL plus bodies plus what tuber holds back
+capacity.storage_limit     # => 10_737_418_240
+capacity.memory_fraction   # => 0.0015
+capacity.storage_fraction  # => 0.0029
+capacity.fraction          # => 0.0029, the fuller of the two
+```
+
+That's enough to save the remaining room for work that matters:
+
+```ruby
+fraction = @tuber.capacity.fraction
+if fraction && fraction >= 0.8
+  # skip the background put; user-facing puts still go through
+end
+```
+
+A budget reads as **unlimited** when no limit is set (`--max-jobs-size 0`, or a
+server without `-b`, which doesn't enforce `--max-storage-bytes`). Then its
+`*_limit` and `*_fraction` are nil, `*_used` is still reported, and
+`memory_unlimited?` / `storage_unlimited?` is true. A budget reads as
+**unknown** when the server doesn't report it (beanstalkd, or a Tuber older
+than the field). Then every field for it is nil and `memory_known?` /
+`storage_known?` is false. `fraction` is nil when neither budget is known and
+limited, so a `fraction &&` guard fails open on both.
+
+`storage_used` counts what tuber holds back before refusing a put (one WAL
+segment, and 64 bytes for the headers of the body being put). So a put is
+refused once its body is larger than `storage_limit - storage_used`: at a
+fraction of 1.0, any body that isn't empty. On a persistent server, job bodies are stored
+on disk, so the memory budget mostly tracks how many jobs there are, not how
+big they are.
+
+Each call asks the server. Cache the result yourself if you check it on every
+put.
+
 ## Configuration
 
 ```ruby
