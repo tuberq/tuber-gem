@@ -964,11 +964,15 @@ class Tuber
       end
     end
 
-    # Connects, retrying while the server is refusing or unreachable.
+    # Connects, retrying while the server is refusing or unreachable. Any
+    # other failure, such as Errno::EADDRNOTAVAIL with the local ports used
+    # up, isn't retried but raises NotConnected all the same, as a failed
+    # Connection.new does: a reconnect before a command must not let a raw
+    # Errno out to a caller rescuing Tuber::NotConnected.
     #
     # @param [Integer] tries The maximum number of connect attempts
     # @param [Numeric] retry_interval The time to wait between attempts
-    # @raise [Tuber::NotConnected] Every attempt failed
+    # @raise [Tuber::NotConnected] Every attempt failed, naming why
     def _connect(tries: MAX_RETRIES, retry_interval: DEFAULT_RETRY_INTERVAL)
       establish_connection
     rescue *CONNECT_ERRORS => ex
@@ -976,6 +980,8 @@ class Tuber
       _raise_not_connected!(ex) if tries <= 0
       sleep(retry_interval || DEFAULT_RETRY_INTERVAL)
       retry
+    rescue StandardError => ex
+      _raise_not_connected!(ex)
     end
 
     # The host provided by the TUBER_URL environment variable (or BEANSTALKD_URL,

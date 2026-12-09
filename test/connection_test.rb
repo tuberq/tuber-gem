@@ -751,6 +751,24 @@ describe Tuber::Connection do
       assert_kind_of Errno::ECONNREFUSED, err.cause
     end
 
+    it "raises NotConnected, not the raw error, for a connect failure it doesn't retry" do
+      # As Connection.new does. With the local ports used up, connect raises
+      # EADDRNOTAVAIL, which no caller rescuing Tuber::NotConnected expects.
+      TCPSocket.stubs(:new).raises(Errno::EADDRNOTAVAIL.new)
+
+      err = assert_raises(Tuber::NotConnected) { @bc.reconnect!(retry_interval: 0.01) }
+      assert_match(/EADDRNOTAVAIL/, err.message)
+      assert_kind_of Errno::EADDRNOTAVAIL, err.cause
+    end
+
+    it "raises NotConnected for it on the reconnect before a command, too" do
+      @bc.send(:_drop_socket) # lost, not closed: the next command reconnects first
+      TCPSocket.stubs(:new).raises(Errno::EADDRNOTAVAIL.new)
+
+      err = assert_raises(Tuber::NotConnected) { @bc.transmit('stats') }
+      assert_kind_of Errno::EADDRNOTAVAIL, err.cause
+    end
+
     it "is reachable from the Tuber instance" do
       client = Tuber.new(tuber_address)
       client.tubes.watch("reconn_delegate")
