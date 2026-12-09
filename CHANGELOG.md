@@ -4,6 +4,11 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+* `tuber.cons` sets a `con:` key's limit and interval in the server, for Tuber 0.22.0's `con-set` (tuberq/tuber#12). `tuber.cons.set("shopify", limit: 4, interval: 500)` allows 4 of the key's jobs at once and starts one at most every 500 ms, across every tube and worker. The limit overrides the jobs' `con: [key, n]`, up or down, `limit: 0` pauses the key, and `nil` clears a setting. An interval is in milliseconds, as tuber reports it everywhere, and an `ActiveSupport::Duration` is taken in milliseconds, so `interval: 2.seconds` is 2000. `if_limit:` and `if_interval:` make it a compare-and-set against the values in force, `nil` meaning "no setting": it returns a `Tuber::Cons::SetResult` with the limit and interval in force, and `applied?` false when a check failed and nothing changed. `tuber.cons.stats(key)` returns the key's limit, whether it's set, its interval and time left, and its running and ready jobs, or nil for a key with neither settings nor jobs; `tuber.cons.list` lists the keys with settings. A key, limit or interval tuber would refuse raises `ArgumentError` before anything is sent. beanstalkd and older Tubers raise `Tuber::UnknownCommandError`. Tuber 0.22.0 keeps the settings in memory only, so the README shows setting them at boot with `if_limit: nil, if_interval: nil`.
+* From Tuber 0.22.0 a job's `concurrency_limit`, in `reserve_stats` and `stats`, is its key's limit in force rather than the `n` it was put with, and both carry `concurrency_interval`. The gem passes them through as before.
+
 ## 0.14.0 (December 9 2026)
 
 Reserved jobs come with their stats from Tuber 0.20.0, so `process!` and a

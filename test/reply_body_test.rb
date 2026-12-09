@@ -214,6 +214,24 @@ describe Tuber::ReplyBody do
     end
   end
 
+  describe "for stats-con and list-cons" do
+    it "keeps a key named with digits as text" do
+      stats = parse("stats-con 12345", "---\nkey: \"12345\"\nlimit: 4\nlimit-set: true\ninterval: 500\n")
+      assert_equal "12345", stats['key']
+      assert_equal 4, stats['limit']
+      assert_equal true, stats['limit-set']
+      assert_equal "2026-12-09", parse("stats-con 2026-12-09", "---\nkey: 2026-12-09\n")['key']
+      assert_equal %w[12345 shopify], parse("list-cons", "---\n- 12345\n- shopify\n")
+    end
+  end
+
+  describe "for key=value words" do
+    it "reads numbers as numbers, skips a word without =, and is nil for none" do
+      assert_equal({ "limit" => 4, "interval" => 500 }, Tuber::ReplyBody.words(%w[limit=4 bare interval=500]))
+      assert_nil Tuber::ReplyBody.words([])
+    end
+  end
+
   describe "for list-tubes and list-tubes-watched" do
     it "reads every item as a String" do
       tubes = parse("list-tubes", "---\n- default\n- 123\n- yes\n- null\n- 0x1F\n- 1.5\n- maint-x\n")

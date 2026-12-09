@@ -63,6 +63,10 @@ class Tuber
     # connection asks for the job's stats on them (see #_ask_for_reserve_meta).
     RESERVE_COMMANDS = %w[reserve reserve-with-timeout reserve-job reserve-batch].freeze
 
+    # con-set's replies: applied, or not because an `if-` check failed. Each
+    # has the key's limit and interval in force after it (see Tuber::Cons#set).
+    CON_SET_STATES = %w[CON_SET CON_CHANGED].freeze
+
     # Most jobs or ids a batch command takes on a server that doesn't report
     # its own limit in stats: every Tuber with reserve-batch and delete-batch
     # refuses more than 1000.
@@ -582,6 +586,10 @@ class Tuber
       body = nil
       if status == 'FLUSHED'
         return { status: status, id: body_values[1] }
+      end
+      if CON_SET_STATES.include?(status)
+        # con-set's reply has the key's limit and interval as key=value words.
+        return { status: status, body: ReplyBody.words(body_values.drop(1)) || {} }
       end
       if ['OK','FOUND', 'RESERVED'].include?(status)
         # Read to the end of the reply before parsing it, so a parser that

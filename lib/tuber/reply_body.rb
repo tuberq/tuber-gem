@@ -2,10 +2,10 @@
 
 class Tuber
   # Reads the body of an OK reply. Every one the server sends is flat YAML:
-  # `key: value` lines (stats, stats-job, stats-tube, stats-group) or
-  # `- item` lines (list-tubes, list-tubes-watched), after a `---` line. Also
-  # reads the stats-job fields tuber puts on a RESERVED line (see
-  # .reserve_fields).
+  # `key: value` lines (stats, stats-job, stats-tube, stats-group,
+  # stats-con) or `- item` lines (list-tubes, list-tubes-watched, list-cons),
+  # after a `---` line. Also reads the `key=value` words tuber puts on a
+  # RESERVED line (see .reserve_fields) and a con-set reply (see .words).
   #
   # A YAML loader guesses each bare value's type, so a key `12345` came back
   # an Integer, `yes` came back true and `2026-12-09` raised. This reads each
@@ -24,6 +24,7 @@ class Tuber
       'stats-job' => %w[tube state idempotency-key group after-group concurrency-key].freeze,
       'stats-tube' => %w[name].freeze,
       'stats-group' => %w[name].freeze,
+      'stats-con' => %w[key].freeze,
     }.freeze
 
     INTEGER = /\A-?\d+\z/
@@ -73,7 +74,19 @@ class Tuber
     #   ReplyBody.reserve_fields(%w[tube=fetch pri=100 group=2026-12-09])
     #     # => { "tube" => "fetch", "pri" => 100, "group" => "2026-12-09" }
     def self.reserve_fields(words)
-      text_fields = TEXT_FIELDS['stats-job']
+      self.words(words, TEXT_FIELDS['stats-job'])
+    end
+
+    # Reads `key=value` words, each split at its first `=` and typed as a
+    # `key: value` value would be, except that a key in +text_fields+ stays
+    # text. A word without an `=` is skipped.
+    #
+    # @param [Array<String>] words The words
+    # @param [Array<String>] text_fields Keys whose values are text
+    # @return [Hash{String => String, Integer}, nil] nil when there are none
+    # @example
+    #   ReplyBody.words(%w[limit=4 interval=500]) # => { "limit" => 4, "interval" => 500 }
+    def self.words(words, text_fields = [])
       fields = nil
       words.each do |word|
         key, raw = word.split('=', 2)

@@ -73,6 +73,30 @@ class MiniTest::Unit::TestCase
     skip "requires a Tuber server with recurring schedules" unless $tuber_schedules
   end
 
+  # Whether the server holds settings for con: keys (con-set,
+  # tuberq/tuber#12). An older tuber, and beanstalkd, answer UNKNOWN_COMMAND
+  # to list-cons.
+  def tuber_cons?
+    if $tuber_cons.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        client.cons.list
+        $tuber_cons = true
+      rescue Tuber::UnknownCommandError
+        $tuber_cons = false
+      ensure
+        client.close
+      end
+    end
+    $tuber_cons
+  end
+
+  # Skips the current test unless the server holds settings for con: keys.
+  def require_cons!
+    require_tuber!
+    skip "requires a Tuber server with con-set" unless tuber_cons?
+  end
+
   # Skips the current test unless the server takes put-batch, which it says
   # by reporting max-put-batch in stats (tuberq/tuber#5). Until
   # ghcr.io/tuberq/tuber:latest has it, these run only locally, against a

@@ -2,7 +2,7 @@
 
 require 'thread' unless defined?(Mutex)
 
-%w(version configuration errors reply_body connection tube job stats schedules capacity).each do |f|
+%w(version configuration errors reply_body connection tube job stats schedules cons capacity).each do |f|
   require "tuber/#{f}"
 end
 
@@ -58,6 +58,15 @@ class Tuber
   # @api public
   def schedules
     @schedules ||= Schedules.new(self)
+  end
+
+  # Returns Tuber::Cons object for the settings of the server's `con:` keys:
+  # a limit and an interval between starts (Tuber 0.22.0+).
+  #
+  # @return [Tuber::Cons] cons object
+  # @api public
+  def cons
+    @cons ||= Cons.new(self)
   end
 
   # How full the server is against its two put budgets, memory

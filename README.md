@@ -414,6 +414,54 @@ The second job won't be reserved until the first is deleted, released, or buried
 @tube.put "api-call-2", con: ["api", 3]
 ```
 
+#### Limits and intervals on the key (Tuber 0.22.0+)
+
+`tuber.cons.set` gives a key settings in the server: a limit, which overrides
+every job's `[key, n]` at once, up or down, and an interval, the least time in
+milliseconds between starts of its jobs, across every tube and worker. To
+scrape a site that allows 2 requests a second, 4 at a time:
+
+```ruby
+tuber.cons.set("shopify", limit: 4, interval: 500)
+# => #<struct Tuber::Cons::SetResult limit=4, interval=500, applied=true>
+@tube.put url, con: "shopify"
+```
+
+While the key waits out its interval, `reserve` hands out other jobs, and a
+reserve that's waiting takes the key's next job the moment the interval ends.
+`limit: 0` pauses the key, leaving its running jobs to finish, and `nil` clears a
+setting. An `ActiveSupport::Duration` works as an interval: `interval: 2.seconds`
+is 2000.
+
+`if_limit:` and `if_interval:` make it a compare-and-set against the values in
+force, so a worker that's throttled can back off without ten workers each
+doubling the interval. A reserved job carries the values in force, so each
+worker sends the one it saw, and all but the first get `applied?` false:
+
+```ruby
+rescue TooManyRequests
+  seen = job.reserve_stats.concurrency_interval
+  tuber.cons.set("shopify", interval: [seen * 2, 1000].max, if_interval: seen)
+```
+
+`tuber.cons.stats("shopify")` shows the key's limit and whether it's set, its
+interval and how long until it lets another job start, and its running and ready
+jobs; `tuber.cons.list` lists the keys with settings.
+
+**Tuber 0.22.0 holds the settings in memory only**, so a restart clears them:
+limits go back to the jobs' `[key, n]`, and there's no interval. Set them when
+your app starts with `if_limit: nil, if_interval: nil`, "only if not set", which
+puts them back after a restart without undoing values changed by hand. Since
+that leaves values already set alone, change a key's settings with a plain `set`.
+
+```ruby
+tuber.cons.set("shopify", limit: 4, interval: 500, if_limit: nil, if_interval: nil)
+```
+
+From Tuber 0.22.0 a job's `concurrency_limit`, in `reserve_stats` and `stats`,
+is its key's limit in force, not the `n` the job was put with. Tuber deprecates
+`[key, n]` in favour of the key's settings, and drops it at 1.0.
+
 ### Weighted Tubes (Tuber only)
 
 By default, `reserve` picks the highest-priority job across all watched tubes. Switch to weighted mode to select tubes randomly in proportion to their weight:
