@@ -54,8 +54,10 @@ class Tuber
     # @api public
     def put(body, options={})
       serialized_body = config.job_serializer.call(body)
-      # Built, and so checked, before anything is sent.
-      command = "put #{put_args(serialized_body, options)}\r\n#{serialized_body}"
+      # Built, and so checked, before anything is sent. Binary, as put_batch
+      # sends it, so a body that isn't valid in its own encoding, or is in
+      # one ASCII can't mix with, goes as the bytes it is.
+      command = "put #{put_args(serialized_body, options)}\r\n".b << serialized_body.b
       safe_use { transmit(command) }
     end
 

@@ -420,6 +420,11 @@ describe Tuber::Connection do
       assert_equal 'INSERTED', res[:status]
     end
 
+    it "should send a command that isn't valid in its own encoding" do
+      res = @bc.transmit "put 0 0 100 2\r\n" + "\xff\xfe".dup.force_encoding(Encoding::UTF_8)
+      assert_equal 'INSERTED', res[:status]
+    end
+
     it "should retry idempotent command with success after one connection failure" do
       TCPSocket.any_instance.expects(:readline).times(2).
         raises(EOFError.new).then.

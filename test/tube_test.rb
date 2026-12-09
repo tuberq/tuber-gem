@@ -34,6 +34,21 @@ describe Tuber::Tube do
       assert_equal '{"foo":"bar"}', @tube.peek(:ready).body
     end
 
+    it "sends a body that isn't valid in its own encoding as the bytes it is" do
+      # Such as File.read of an image, tagged UTF-8. put_batch took it, and
+      # put raised ArgumentError: invalid byte sequence in UTF-8.
+      body = "\xff\xfe\x00image".dup.force_encoding(Encoding::UTF_8)
+      id = @tube.put(body)[:id]
+      assert_equal body.b, @beanstalk.jobs.find(id).body.b
+    end
+
+    it "sends a body in an encoding ASCII can't mix with as the bytes it is" do
+      # It raised Encoding::CompatibilityError building the command.
+      body = "café".encode(Encoding::UTF_16LE)
+      id = @tube.put(body)[:id]
+      assert_equal body.b, @beanstalk.jobs.find(id).body.b
+    end
+
     it "refuses a tag value that would run as commands, sending nothing" do
       bystander = @tube.put("bystander")[:id]
       sent = record_commands

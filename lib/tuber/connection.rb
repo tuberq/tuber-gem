@@ -150,14 +150,16 @@ class Tuber
     #   @conn.transmit('stats')
     #
     def transmit(command, **options)
-      verb = command.to_s[/\A\S+/]
+      # Binary before anything reads it: a body that isn't valid in the
+      # command's encoding would make the matching below raise.
+      command = command.to_s.b
+      verb = command[/\A\S+/]
       retransmit = !NON_IDEMPOTENT_COMMANDS.include?(verb)
       _with_retry(retransmit: retransmit, **options.slice(:retry_interval, :init)) do
         @mutex.synchronize do
           _raise_not_connected! unless connection
 
-          command = command.dup.force_encoding('ASCII-8BIT') if command.respond_to?(:force_encoding)
-          _write(command.to_s + "\r\n", read_timeout: _read_timeout_for(command))
+          _write(command + "\r\n", read_timeout: _read_timeout_for(command))
           res = connection.readline
           parse_response(command, res)
         end
