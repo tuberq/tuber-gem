@@ -4,6 +4,11 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## 0.12.1 (December 9 2026)
+
+* Fix `put_batch` leaving a client dead after it gave up. When the server kept answering `DRAINING`, or answered a `put-batch` with a job count the gem couldn't read past, `put_batch` closed the connection as `close` does, so every later command raised `Tuber::NotConnected` until `reconnect!`. It now drops the socket, as `put` has since 0.12.0, and the next command reconnects.
+* `connect_retry_interval` now spaces the connect attempts of a connection that reconnects by itself, as it already did for a cold start and `reconnect!`. Those attempts always waited a second, so with `connect_retries = 15` and `connect_retry_interval = 2` a client already connected rode out about 15 seconds of an outage and a fresh one about 30. Nothing changes at the default of 1. A `retry_interval:` passed to `transmit` still wins, and the wait between `DRAINING` retries is still a second.
+
 ## 0.12.0 (December 9 2026)
 
 Values from the server now come back exactly as it sends them. A `process!`
