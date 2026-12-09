@@ -4,6 +4,16 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+Values from the server now come back exactly as it sends them. A `process!`
+loop no longer buries every job in a tube with a hyphen in its name.
+
+* Fix `process!` burying every job in a tube whose name has a `-`. `Job#tube` comes from `stats-job`, which came back with the `-` turned into `_`, so no handler matched and the job was buried.
+* Fix the values of `stats`, `stats-job`, `stats-tube` and `stats-group`. Every `OK` body went through a workaround inherited from beaneater for Psych 4's `YAML.load`, which turns every `:`, `-` and `~` in every value into `_`, quoted values included, and then let YAML guess each bare value's type. An `idp:` key `book-4` came back as `"book_4"`, a tube `maintenance-x` as `"maintenance_x"`, a key `2026-12-09` as the Integer `20261209`, a key `12345` as an Integer, and `yes`, `no`, `on` and `off` as booleans. The gem now reads bodies line by line: a quoted value is a String, whole numbers are Integers, decimals are Floats, `true` and `false` are booleans, an empty value or `""` is nil, and anything else is the String as sent. Keys and names are always Strings, whatever they look like: `idempotency-key`, `group`, `after-group`, `concurrency-key`, `tube` and `state` in `stats-job`, `id`, `name`, `hostname`, `os`, `platform` and `version` in `stats`, and `name` in `stats-tube` and `stats-group`. That holds against servers that send them bare (tuber up to 0.17, beanstalkd's `id`) and servers that quote them (tuberq/tuber#9). A job put again with the keys read from its `stats-job` now deduplicates against the original.
+* Behaviour change: code that matched the underscored values, such as `job.stats.tube == "maintenance_x"`, has to match the real ones. `list-tubes` and `list-tubes-watched` give every name as a String: the raw `transmit('list-tubes')[:body]` gave the Integer `123` for a tube named `123`, `true` for `yes`, nil for `null` and `31` for `0x1F`, and `tubes.all` and `tubes.watched` turned those into `"123"`, `"true"`, `""` and `"31"`. `tubes.watched` also dropped the weight of a tube named like a number, so a reconnect replayed it unweighted.
+* `schedules.stats` reads the `\"` and `\\` escapes in a quoted value, as `stats` does.
+
 ## 0.11.0 (December 8 2026)
 
 Many jobs in one call. `put_batch` sends them as Tuber's `put-batch`, up to

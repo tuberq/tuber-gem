@@ -46,6 +46,18 @@ describe Tuber::Tubes do
     it 'should raise invalid name for bad tube' do
       assert_raises(Tuber::InvalidTubeName) { @beanstalk.tubes.watch('; ') }
     end
+
+    it 'should keep the names and weights of tubes named like numbers or booleans' do
+      require_tuber!
+      @beanstalk.tubes.watch('123', weight: 5)
+      @beanstalk.tubes.watch('yes')
+
+      assert_equal %w[123 default yes], @beanstalk.tubes.watched.map(&:name).sort
+      # tubes_watched held 123 as an Integer, which dropped its weight, so a
+      # reconnect replayed it unweighted.
+      assert_equal %w[123 default yes], @beanstalk.connection.tubes_watched.sort
+      assert_equal({ '123' => 5 }, @beanstalk.connection.tube_weights)
+    end
   end # watch! & watched
 
   describe "for #all" do
@@ -59,6 +71,20 @@ describe Tuber::Tubes do
       ['default', 'foo', 'bar'].each do |t|
         assert @beanstalk.tubes.all.map(&:name).include?(t)
       end
+    end
+
+    it 'should name tubes exactly as the server lists them' do
+      # YAML read `- 123` as 123 and `- yes` as true, so `yes` came back as
+      # a tube named "true".
+      names = %w[123 yes 0x1F]
+      names.each { |name| @beanstalk.tubes.find(name).put 'named' }
+
+      listed = @beanstalk.connection.transmit('list-tubes')[:body]
+      names.each { |name| assert_includes listed, name }
+      assert listed.all? { |name| name.is_a?(String) }, listed.inspect
+      names.each { |name| assert_includes @beanstalk.tubes.all.map(&:name), name }
+    ensure
+      names.each { |name| @beanstalk.tubes.find(name).clear }
     end
   end # all
 

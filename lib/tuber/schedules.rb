@@ -149,14 +149,13 @@ class Tuber
     end
 
     # Converts one stats-schedule value by how tuber writes it: a quoted value
-    # is a String, `""` meaning none (nil); bare digits are a counter; any
-    # other bare value is a time.
+    # is a String, `""` meaning none (nil), read as Tuber::ReplyBody reads
+    # one; bare digits are a counter; any other bare value is a time.
     #
     # @api private
     def self.stat_value(value)
       if value.start_with?('"')
-        string = value.delete_prefix('"').delete_suffix('"')
-        string.empty? ? nil : string
+        ReplyBody.text(value)
       elsif value.match?(/\A\d+\z/)
         value.to_i
       else

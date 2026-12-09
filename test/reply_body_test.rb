@@ -1,0 +1,187 @@
+# frozen_string_literal: true
+
+# test/reply_body_test.rb
+
+require File.expand_path('../test_helper', __FILE__)
+
+# Bodies as servers send them, read without a server. The gem used to run
+# these through a gsub and YAML.load, which turned every `-`, `:` and `~` in
+# a value into `_` and let YAML guess the type of every bare value.
+describe Tuber::ReplyBody do
+  def parse(command, body)
+    Tuber::ReplyBody.parse(command, body)
+  end
+
+  describe "for stats-job" do
+    # tuber up to 0.17 sends the keys bare.
+    before do
+      @stats = parse("stats-job 42", <<~BODY)
+        ---
+        id: 42
+        tube: "maintenance-x"
+        state: reserved
+        pri: 1024
+        time-left: -1
+        idempotency-key: book-4
+        idempotency-ttl: 300
+        group: 2026-12-09
+        after-group: yes
+        concurrency-key: 12345
+        concurrency-limit: 2
+      BODY
+    end
+
+    it "keeps - and : in values" do
+      assert_equal "maintenance-x", @stats['tube']
+      assert_equal "book-4", @stats['idempotency-key']
+    end
+
+    it "keeps keys that look like numbers, dates or booleans as sent" do
+      assert_equal "12345", @stats['concurrency-key']
+      assert_equal "2026-12-09", @stats['group']
+      assert_equal "yes", @stats['after-group']
+    end
+
+    it "reads the job's id and counters as Integers" do
+      assert_equal 42, @stats['id']
+      assert_equal 1024, @stats['pri']
+      assert_equal(-1, @stats['time-left'])
+      assert_equal 2, @stats['concurrency-limit']
+    end
+
+    it "keeps other bare text as sent" do
+      assert_equal "reserved", @stats['state']
+    end
+
+    it "keeps digits-only keys whole, leading zeros and all" do
+      stats = parse("stats-job 1", "---\nidempotency-key: 0123\ngroup: 1_000\nafter-group: 0x1F\n")
+      assert_equal "0123", stats['idempotency-key']
+      assert_equal "1_000", stats['group']
+      assert_equal "0x1F", stats['after-group']
+    end
+
+    it "reads a key that has none, empty or \"\", as nil" do
+      stats = parse("stats-job 1", "---\nidempotency-key: \ngroup:\nconcurrency-key: \"\"\n")
+      assert_nil stats['idempotency-key']
+      assert_nil stats['group']
+      assert_nil stats['concurrency-key']
+      assert_equal %w[idempotency-key group concurrency-key], stats.keys
+    end
+
+    it "reads a quoted key, as servers that quote them send it" do
+      stats = parse("stats-job 1", "---\nidempotency-key: \"12345\"\ngroup: \"book-4\"\n")
+      assert_equal "12345", stats['idempotency-key']
+      assert_equal "book-4", stats['group']
+    end
+
+    it "keeps the underscores StatStruct puts in key names out of the values" do
+      struct = Tuber::StatStruct.from_hash(@stats)
+      assert_equal "book-4", struct.idempotency_key
+      assert_equal "maintenance-x", struct.tube
+    end
+  end
+
+  describe "for stats" do
+    it "reads tuber's stats" do
+      stats = parse("stats", <<~BODY)
+        ---
+        current-jobs-ready: 3
+        version: "tuber 0.17.0"
+        rusage-utime: 0.012345
+        rusage-stime: 1.500000
+        binlog-enabled: true
+        draining: false
+        current-schedules-size: 0
+        id: beb9a98625783835
+        name:
+        hostname: 38fe6a4f2833
+        os: Linux 7.0.14-linuxkit
+        platform: aarch64
+      BODY
+
+      assert_equal 3, stats['current-jobs-ready']
+      assert_equal "tuber 0.17.0", stats['version']
+      assert_equal 0.012345, stats['rusage-utime']
+      assert_equal 1.5, stats['rusage-stime']
+      assert_equal true, stats['binlog-enabled']
+      assert_equal false, stats['draining']
+      assert_equal 0, stats['current-schedules-size']
+      assert_equal "beb9a98625783835", stats['id']
+      assert_nil stats['name']
+      assert_equal "38fe6a4f2833", stats['hostname']
+      assert_equal "Linux 7.0.14-linuxkit", stats['os']
+      assert_equal "aarch64", stats['platform']
+    end
+
+    it "keeps an instance id or name that is all digits as text" do
+      stats = parse("stats", "---\nid: 0123456789012345\nname: 2026\nhostname: on\n")
+      assert_equal "0123456789012345", stats['id']
+      assert_equal "2026", stats['name']
+      assert_equal "on", stats['hostname']
+    end
+
+    it "turns back the escapes in a quoted value" do
+      stats = parse("stats", "---\nhostname: \"say \\\"hi\\\"\"\nos: \"C:\\\\tuber\"\n")
+      assert_equal 'say "hi"', stats['hostname']
+      assert_equal 'C:\\tuber', stats['os']
+    end
+
+    it "reads a quoted name as tuberq/tuber#9 sends it" do
+      assert_equal 'eu "1" \\ 2', parse("stats", "---\nname: \"eu \\\"1\\\" \\\\ 2\"\n")['name']
+    end
+
+    it "reads beanstalkd's stats" do
+      stats = parse("stats", <<~BODY)
+        ---
+        current-jobs-urgent: 1
+        max-job-size: 65535
+        version: "1.13"
+        rusage-utime: 0.000916
+        binlog-max-size: 10485760
+        draining: false
+        id: 397c3510cea57aa9
+        hostname: "nervous-energy.local"
+        os: "Darwin Kernel Version 27.2.0: Thu Oct 15 00:02:46 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T6000"
+        platform: "arm64"
+      BODY
+
+      assert_equal 1, stats['current-jobs-urgent']
+      assert_equal "1.13", stats['version']
+      assert_equal 0.000916, stats['rusage-utime']
+      assert_equal false, stats['draining']
+      assert_equal "397c3510cea57aa9", stats['id']
+      assert_equal "nervous-energy.local", stats['hostname']
+      assert_equal "Darwin Kernel Version 27.2.0: Thu Oct 15 00:02:46 PDT 2026; " \
+                   "root:xnu-13432.41.4~25/RELEASE_ARM64_T6000", stats['os']
+      assert_equal "arm64", stats['platform']
+    end
+  end
+
+  describe "for stats-tube and stats-group" do
+    it "keeps a tube or group named with digits as text" do
+      assert_equal "123", parse("stats-tube 123", "---\nname: 123\npause: 0\n")['name']
+      assert_equal "2026-12-09", parse("stats-group 2026-12-09", "---\nname: \"2026-12-09\"\nready: 1\n")['name']
+    end
+
+    it "reads tuber's six-place floats" do
+      stats = parse("stats-tube t", "---\nname: \"t\"\nbury-rate: 0.250000\nprocessing-time-ewma: 12.000000\n")
+      assert_equal 0.25, stats['bury-rate']
+      assert_equal 12.0, stats['processing-time-ewma']
+    end
+  end
+
+  describe "for list-tubes and list-tubes-watched" do
+    it "reads every item as a String" do
+      tubes = parse("list-tubes", "---\n- default\n- 123\n- yes\n- null\n- 0x1F\n- 1.5\n- maint-x\n")
+      assert_equal %w[default 123 yes null 0x1F 1.5 maint-x], tubes
+    end
+
+    it "takes the quotes off a quoted item" do
+      assert_equal %w[default 123], parse("list-tubes-watched", "---\n- \"default\"\n- \"123\"\n")
+    end
+
+    it "reads an empty list as []" do
+      assert_equal [], parse("list-tubes", "---\n")
+    end
+  end
+end

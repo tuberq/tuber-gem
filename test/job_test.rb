@@ -258,6 +258,49 @@ describe Tuber::Job do
     end
   end # ttr
 
+  describe "for #stats" do
+    before do
+      require_tuber!
+      @tube = @beanstalk.tubes.find('stats-as-sent')
+      @tube.clear
+      # A dedup key outlives its job by its TTL, so each run needs its own.
+      @key = "book-4-#{rand(1 << 30)}"
+    end
+
+    it "should return the job's keys and tube exactly as they were put" do
+      @tube.put 'book', idp: @key, con: '2026-12-09', grp: '12345', aft: 'yes'
+      stats = @tube.peek(:ready).stats
+
+      assert_equal 'stats-as-sent', stats.tube
+      assert_equal @key, stats.idempotency_key
+      assert_equal '2026-12-09', stats.concurrency_key
+      assert_equal '12345', stats.group
+      assert_equal 'yes', stats.after_group
+      assert_kind_of Integer, stats.id
+    end
+
+    it "should dedup a put with the idempotency key stats-job reported" do
+      # How a job is copied with its keys: read them from stats-job, put
+      # again with them. A garbled key didn't dedup against later puts.
+      @tube.put 'book', idp: [@key, 60]
+      job = @tube.peek(:ready)
+
+      res = @tube.put 'book again', idp: [job.stats.idempotency_key, 60]
+
+      assert_equal job.id, res[:id]
+      assert_equal 1, @tube.stats.current_jobs_ready
+    end
+  end # stats
+
+  describe "for #tube" do
+    it "should return a hyphenated tube's name" do
+      tube = @beanstalk.tubes.find('job-tube-x')
+      tube.clear
+      tube.put 'x'
+      assert_equal 'job-tube-x', tube.peek(:ready).tube
+    end
+  end # tube
+
   describe "for #delay" do
     before do
       @tube.put 'bar', :delay => 5

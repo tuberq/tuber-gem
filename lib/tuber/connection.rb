@@ -322,9 +322,9 @@ class Tuber
     end
 
     # Sends a command answered with `OK <bytes>` and returns the body
-    # unparsed. For replies whose values #parse_response would mangle:
-    # its Psych workaround rewrites `:`, `-` and `~` inside every value, and
-    # stats-schedule's times, specs and tags are full of them.
+    # unparsed, for replies #parse_response doesn't read: list-schedules and
+    # stats-schedule, whose times, specs and tags Tuber::Schedules reads
+    # itself.
     #
     # @param [String] command A command whose success reply is `OK <bytes>`
     # @return [String] The reply body (the YAML document), without its CRLF
@@ -547,8 +547,7 @@ class Tuber
         bytes_size = body_values[-1].to_i
         raw_body = connection.read(bytes_size)
         body = if status == 'OK'
-          psych_v4_valid_body = raw_body.gsub(/^(.*?): (.*)$/) { "#{$1}: #{$2.gsub(/[\:\-\~]/, '_')}" }
-          YAML.load(psych_v4_valid_body)
+          ReplyBody.parse(cmd, raw_body.force_encoding(Encoding::UTF_8))
         else
           config.job_parser.call(raw_body)
         end

@@ -150,6 +150,28 @@ describe Tuber::Jobs do
     end
   end # for_process!
 
+  describe "for process! on a hyphenated tube" do
+    it "should hand the job to the tube's handler, not bury it" do
+      # Job#tube comes from stats-job, which came back as "tube_hyphen_x",
+      # so no handler matched and the job was buried.
+      cleanup_tubes!(['tube-hyphen-x'])
+      handled = []
+      @jobs.register('tube-hyphen-x') do |job|
+        handled << job.body
+        job.delete # settled, so stopping the loop doesn't bury it
+        raise Tuber::AbortProcessingError
+      end
+      @beanstalk.tubes.find('tube-hyphen-x').put 'hyphen'
+
+      Timeout.timeout(5) { @jobs.process!(:reserve_timeout => 1) }
+
+      assert_equal ['hyphen'], handled
+      assert_equal 0, @beanstalk.tubes.find('tube-hyphen-x').stats.current_jobs_buried
+    ensure
+      cleanup_tubes!(['tube-hyphen-x'])
+    end
+  end # process! on a hyphenated tube
+
   # Each command is a round trip to the server, so process! should send only
   # the ones it needs. Commands before the reserve (watch, ignore) are set-up.
   describe "for process! round trips" do

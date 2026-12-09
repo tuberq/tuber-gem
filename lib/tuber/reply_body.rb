@@ -1,0 +1,86 @@
+# frozen_string_literal: true
+
+class Tuber
+  # Reads the body of an OK reply. Every one the server sends is flat YAML:
+  # `key: value` lines (stats, stats-job, stats-tube, stats-group) or
+  # `- item` lines (list-tubes, list-tubes-watched), after a `---` line.
+  #
+  # A YAML loader guesses each bare value's type, so a key `12345` came back
+  # an Integer, `yes` came back true and `2026-12-09` raised. This reads each
+  # value by how the server writes it instead, and returns text as it was
+  # sent.
+  #
+  # @api private
+  module ReplyBody
+    # Fields that are text whatever they look like, by command. Servers up to
+    # tuber 0.17 send some of these without quotes, so a digits-only key would
+    # otherwise read as a number. Only the command says which they are: `id`
+    # is the job's number in stats-job, and the server's hex instance id in
+    # stats.
+    TEXT_FIELDS = {
+      'stats' => %w[id name hostname os platform version].freeze,
+      'stats-job' => %w[tube state idempotency-key group after-group concurrency-key].freeze,
+      'stats-tube' => %w[name].freeze,
+      'stats-group' => %w[name].freeze,
+    }.freeze
+
+    INTEGER = /\A-?\d+\z/
+    FLOAT = /\A-?\d+\.\d+\z/
+
+    # @param [String] command The command the body answers, e.g. "stats-job 5"
+    # @param [String] body The reply body
+    # @return [Hash{String => String, Integer, Float, Boolean, nil}, Array<String>]
+    #   A Hash for `key: value` lines, an Array of Strings for `- item` lines
+    # @example
+    #   ReplyBody.parse("stats-job 5", "---\nid: 5\nidempotency-key: 2026-12-09\n")
+    #     # => { "id" => 5, "idempotency-key" => "2026-12-09" }
+    def self.parse(command, body)
+      verb = command.to_s[/\A\S*/]
+      text_fields = TEXT_FIELDS.fetch(verb, [])
+      items = nil
+      fields = nil
+
+      body.each_line do |line|
+        line = line.chomp
+        next if line.empty? || line == '---'
+
+        if line.start_with?('- ')
+          (items ||= []) << (text(line[2..-1].strip) || '')
+        elsif line.include?(':')
+          key, raw = line.split(':', 2)
+          raw = raw.strip
+          (fields ||= {})[key] = text_fields.include?(key) ? text(raw) : value(raw)
+        end
+      end
+
+      items || fields || (verb.start_with?('list-') ? [] : {})
+    end
+
+    # One `key: value` value, by how the server writes it.
+    #
+    # @param [String] value The value as sent, without surrounding spaces
+    # @return [String, Integer, Float, Boolean, nil]
+    def self.value(value)
+      case value
+      when INTEGER then value.to_i
+      when FLOAT then value.to_f
+      when 'true' then true
+      when 'false' then false
+      else text(value)
+      end
+    end
+
+    # A value that is text: the quotes taken off a quoted one, and its \" and
+    # \\ turned back, the only escapes tuber sends. Empty, quoted or not, is
+    # nil.
+    #
+    # @param [String] value The value as sent, without surrounding spaces
+    # @return [String, nil]
+    def self.text(value)
+      if value.length >= 2 && value.start_with?('"') && value.end_with?('"')
+        value = value[1..-2].gsub(/\\(["\\])/) { $1 }
+      end
+      value.empty? ? nil : value
+    end
+  end
+end
