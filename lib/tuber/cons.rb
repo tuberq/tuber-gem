@@ -96,8 +96,9 @@ class Tuber
     #   tuber.cons.set("shopify", limit: 4, interval: 500, if_limit: nil, if_interval: nil)
     #
     #   # On a 429: back off, once however many workers see it
-    #   seen = job.reserve_stats.concurrency_interval
-    #   tuber.cons.set("shopify", interval: [seen * 2, 1000].max, if_interval: seen)
+    #   seen = (job.reserve_stats || job.stats).concurrency_interval
+    #   slower = (seen * 2).clamp(1000, Tuber::Cons::MAX_INTERVAL)
+    #   tuber.cons.set("shopify", interval: slower, if_interval: seen)
     # @api public
     def set(key, limit: KEEP, interval: KEEP, if_limit: KEEP, if_interval: KEEP)
       if limit.equal?(KEEP) && interval.equal?(KEEP)
@@ -109,12 +110,16 @@ class Tuber
     end
 
     # Registers +key+'s settings with the connection, which sends them now
-    # and again on every new socket, each time changing only the settings
-    # the key doesn't have: a #set with +if_limit: nil+ for a limit and
-    # +if_interval: nil+ for an interval, all or nothing. A tuber that
-    # restarts drops every connection, so the reconnect puts back what the
-    # restart cleared, before the command that found the connection gone. A
-    # value changed by hand stays.
+    # and again on every new socket: a #set with +if_limit: nil+ for a limit
+    # and +if_interval: nil+ for an interval. The checks are all or nothing,
+    # so it changes nothing if the key has any of the settings it gives. A
+    # tuber that restarts drops every connection, so the reconnect puts back
+    # what the restart cleared, before the command that found the connection
+    # gone. A value changed by hand stays.
+    #
+    # Give a key the same defaults in every process. After a restart the
+    # first to reconnect sets them, and one that gives only a limit leaves
+    # the key with a limit set, so another's interval for it is refused.
     #
     # Since a key that has settings keeps them, changing the values given
     # here changes nothing until the key has none: change a key's settings
@@ -125,9 +130,10 @@ class Tuber
     # set and change nothing.
     #
     # A server that refuses the con-set raises, and the default is
-    # forgotten. Refused on a reconnect, as by a server rolled back to one
-    # without con-set, it raises from the command that reconnected, once:
-    # the connection's other state is back by then, and the socket is kept.
+    # forgotten, the one it replaced kept. Refused on a reconnect, as by a
+    # server rolled back to one without con-set, it's skipped with a warning
+    # on stderr: the reconnect and the command that made it go on, and the
+    # other defaults are still sent.
     #
     # @param [String] key The `con:` key
     # @param [Integer] limit Most of the key's jobs reserved at once, 0 to
@@ -155,11 +161,13 @@ class Tuber
       key, command = command(key, limit, interval,
                              limit.equal?(KEEP) ? KEEP : nil, interval.equal?(KEEP) ? KEEP : nil)
       connection = client.connection
-      connection.add_con_default(key, command)
+      previous = connection.add_con_default(key, command)
       begin
         result(connection.transmit(command))
-      rescue Tuber::UnexpectedResponse
-        connection.remove_con_default(key, command)
+      rescue Tuber::UnexpectedResponse => ex
+        # Only a refusal of this con-set: the transmit can first heal the
+        # socket, and a refusal of that replay is another command's.
+        connection.remove_con_default(key, command, previous) if ex.cmd == command
         raise
       end
     end
@@ -240,7 +248,7 @@ class Tuber
     end
 
     # A #set interval in milliseconds: a whole number up to MAX_INTERVAL, or
-    # nil for `-`. A Duration is taken in milliseconds.
+    # nil for `-`. An ActiveSupport::Duration is converted to milliseconds.
     #
     # @return [String]
     # @raise [ArgumentError]
@@ -248,8 +256,13 @@ class Tuber
     def self.interval(name, value)
       return '-' if value.nil?
 
-      ms = value.respond_to?(:in_milliseconds) ? value.in_milliseconds : value
-      ms = ms.to_i if ms.is_a?(Float) && ms.finite? && ms == ms.floor
+      # Only a Duration is in seconds. Not respond_to?(:in_milliseconds):
+      # ActiveSupport gives every Numeric that, so plain milliseconds would
+      # be multiplied by 1000.
+      ms = defined?(ActiveSupport::Duration) && value.is_a?(ActiveSupport::Duration) ? value.to_f * 1000 : value
+      # A Float that is a whole number, give or take what * 1000 adds, as
+      # 0.007 * 1000 is 7.000000000000001.
+      ms = ms.round if ms.is_a?(Float) && ms.finite? && (ms - ms.round).abs < 1e-6
       text = ms.to_s
       return text if text.match?(/\A\d+\z/) && text.to_i <= MAX_INTERVAL
 

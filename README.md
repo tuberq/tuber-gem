@@ -443,8 +443,9 @@ you wanted it, so a back-off can take it as done.
 
 ```ruby
 rescue TooManyRequests
-  seen = job.reserve_stats.concurrency_interval
-  tuber.cons.set("shopify", interval: [seen * 2, 1000].max, if_interval: seen)
+  seen = (job.reserve_stats || job.stats).concurrency_interval
+  slower = (seen * 2).clamp(1000, Tuber::Cons::MAX_INTERVAL)
+  tuber.cons.set("shopify", interval: slower, if_interval: seen)
 ```
 
 `tuber.cons.stats("shopify")` shows the key's limit and whether it's set, its
@@ -454,17 +455,21 @@ jobs; `tuber.cons.list` lists the keys with settings.
 **Tuber 0.22.0 holds the settings in memory only**, so a restart clears them:
 limits go back to the jobs' `[key, n]`, and there's no interval. Register your
 app's values with `default` when it starts. The connection sends them now and on
-every reconnect, each time only for settings the key doesn't have, so they come
-back when tuber does, before the command that found it gone, and a value changed
-by hand stays:
+every reconnect, each time only if the key has none of the settings given, so
+they come back when tuber does, before the command that found it gone, and a
+value changed by hand stays:
 
 ```ruby
 tuber.cons.default("shopify", limit: 4, interval: 500)
 ```
 
-Since a key that has settings keeps them, a changed `default` takes effect only
-once the key has none: change a key's settings with a plain `set`. On a Tuber
-that keeps settings across restarts, the re-sends change nothing.
+The check is all or nothing, as `con-set`'s are, so give a key the same defaults
+in every process: after a restart, one that gives only a limit can set it first,
+and another's interval for the key is then refused. Since a key that has
+settings keeps them, a changed `default` takes effect only once the key has
+none: change a key's settings with a plain `set`. A default refused on a
+reconnect is skipped with a warning on stderr. On a Tuber that keeps settings
+across restarts, the re-sends change nothing.
 
 From Tuber 0.22.0 a job's `concurrency_limit`, in `reserve_stats` and `stats`,
 is its key's limit in force, not the `n` the job was put with. Tuber deprecates

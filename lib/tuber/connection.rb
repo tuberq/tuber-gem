@@ -526,16 +526,26 @@ class Tuber
     #
     # @param [String] key The con: key
     # @param [String] command The con-set to send
+    # @return [String, nil] The con-set it replaced, if any
     # @api private
     def add_con_default(key, command)
-      @mutex.synchronize { @con_defaults[key] = command }
+      @mutex.synchronize do
+        previous = @con_defaults[key]
+        @con_defaults[key] = command
+        previous
+      end
     end
 
-    # Forgets +key+'s defaults, if they are still +command+.
+    # Takes back #add_con_default, if +key+'s default is still +command+:
+    # +previous+ is put back, or with none the key is forgotten.
     #
     # @api private
-    def remove_con_default(key, command)
-      @mutex.synchronize { @con_defaults.delete(key) if @con_defaults[key] == command }
+    def remove_con_default(key, command, previous = nil)
+      @mutex.synchronize do
+        next unless @con_defaults[key] == command
+
+        previous ? @con_defaults[key] = previous : @con_defaults.delete(key)
+      end
     end
 
     # Replaces the watched tube list, dropping weights for tubes that are no
@@ -658,11 +668,13 @@ class Tuber
     # would hear of that.
     #
     # Last come the con: keys' defaults (see Tuber::Cons#default), each a
-    # con-set that changes only settings the key doesn't have: a tuber that
-    # restarted lost them, and this puts them back. They go after the tube
-    # state, so a server that refuses them, such as one rolled back to a
-    # tuber without con-set, still gets all of it. An answer of CON_CHANGED
-    # means the key had them already, and is no error.
+    # con-set that changes nothing if the key has any of the settings it
+    # gives: a tuber that restarted lost them, and this puts them back. An
+    # answer of CON_CHANGED means the key had them already. One refused, as
+    # by a server rolled back to a tuber without con-set, is skipped with a
+    # warning and the rest are sent: raised from here, the refusal would
+    # stand in for the error that made the connection reconnect, so a put
+    # that may have gone in would be reported as refused.
     #
     # Callers hold the mutex from the connect until this returns, so no other
     # command goes out on the new socket before its tube state is back: a put
@@ -686,7 +698,13 @@ class Tuber
 
       _replay("reserve-mode #{@reserve_mode}") if @reserve_mode && @reserve_mode.to_s != 'fifo'
 
-      @con_defaults.each_value { |command| _replay(command) }
+      @con_defaults.each do |key, command|
+        begin
+          _replay(command)
+        rescue UnexpectedResponse => ex
+          warn "tuber: #{ex.status} to #{command.inspect} on reconnect: con: key #{key}'s settings weren't put back"
+        end
+      end
     rescue EOFError, Errno::ECONNRESET, Errno::EPIPE, IOError, *TIMEOUT_ERRORS => ex
       _drop_socket
       _raise_not_connected!(ex)

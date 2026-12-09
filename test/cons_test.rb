@@ -10,12 +10,13 @@ describe Tuber::Cons do
     @cons = @beanstalk.cons
     # Settings outlive a test on the server, so each test has keys of its own.
     @key = "gemtest.con.#{Process.pid}.#{rand(1 << 30)}"
+    @key2 = "#{@key}.b"
     @tube_name = "gemtest.cons.#{Process.pid}"
   end
 
   after do
     begin
-      @cons.set(@key, limit: nil, interval: nil) if $tuber_cons && !@mocked
+      [@key, @key2].each { |key| @cons.set(key, limit: nil, interval: nil) } if $tuber_cons && !@mocked
     rescue Tuber::UnexpectedResponse, Tuber::NotConnected
       # the test already failed; don't bury its error under this one
     end
@@ -31,9 +32,37 @@ describe Tuber::Cons do
     sent
   end
 
-  # A Duration, as ActiveSupport makes one, without ActiveSupport.
-  def duration_of(seconds)
-    Object.new.tap { |d| d.define_singleton_method(:in_milliseconds) { seconds * 1000.0 } }
+  # Makes +conn+'s replay of +command+ on a new socket answer UNKNOWN_COMMAND,
+  # as a server rolled back to a tuber without con-set would.
+  def refuse_replay(conn, command)
+    conn.singleton_class.prepend(Module.new do
+      define_method(:_replay) do |c|
+        raise Tuber::UnexpectedResponse.from_status('UNKNOWN_COMMAND', c) if c == command
+        super(c)
+      end
+      private :_replay
+    end)
+  end
+
+  # Yields a maker of ActiveSupport::Durations: a stand-in with what the gem
+  # reads, #to_f in seconds, where ActiveSupport isn't loaded.
+  def with_durations
+    unless defined?(ActiveSupport::Duration)
+      made = true
+      Object.const_set(:ActiveSupport, Module.new)
+      ActiveSupport.const_set(:Duration, Class.new do
+        def initialize(seconds)
+          @seconds = seconds
+        end
+
+        def to_f
+          @seconds.to_f
+        end
+      end)
+    end
+    yield(made ? ->(s) { ActiveSupport::Duration.new(s) } : ->(s) { ActiveSupport::Duration.build(s) })
+  ensure
+    Object.send(:remove_const, :ActiveSupport) if made
   end
 
   describe "for what #set sends" do
@@ -62,15 +91,31 @@ describe Tuber::Cons do
     end
 
     it "takes a Duration in milliseconds" do
-      expect_con_set("con-set #{@key} interval=2000 if-interval=500")
-      @cons.set(@key, interval: duration_of(2), if_interval: duration_of(0.5))
+      with_durations do |duration|
+        expect_con_set("con-set #{@key} interval=2000 if-interval=500")
+        @cons.set(@key, interval: duration.(2), if_interval: duration.(0.5))
+        assert_equal "7", Tuber::Cons.interval(:interval, duration.(0.007))
+        assert_raises(ArgumentError) { Tuber::Cons.interval(:interval, duration.(0.0005)) }
+      end
+    end
+
+    it "keeps a plain number in milliseconds where Numeric has in_milliseconds" do
+      skip "Numeric#in_milliseconds is already defined" if 1.respond_to?(:in_milliseconds)
+      # As ActiveSupport's core_ext/numeric/time does.
+      Numeric.class_eval { def in_milliseconds; self * 1000; end }
+      begin
+        expect_con_set("con-set #{@key} interval=500 if-interval=250")
+        @cons.set(@key, interval: 500, if_interval: 250)
+      ensure
+        Numeric.send(:remove_method, :in_milliseconds)
+      end
     end
 
     it "sends a default with an if- check for each setting it gives" do
       expect_con_set("con-set #{@key} limit=4 interval=500 if-limit=- if-interval=-")
       @cons.default(@key, limit: 4, interval: 500)
       expect_con_set("con-set #{@key} interval=2000 if-interval=-")
-      @cons.default(@key, interval: duration_of(2))
+      @cons.default(@key, interval: 2000)
       expect_con_set("con-set #{@key} limit=0 if-limit=-")
       @cons.default(@key, limit: 0)
     end
@@ -84,6 +129,26 @@ describe Tuber::Cons do
         assert_raises(ArgumentError) { @cons.default("bad key", limit: 1) }
       end
       assert_empty @client.connection.instance_variable_get(:@con_defaults)
+    end
+
+    it "keeps the default a refused one would have replaced" do
+      expect_con_set("con-set #{@key} limit=4 if-limit=-")
+      @cons.default(@key, limit: 4)
+      refused = "con-set #{@key} interval=500 if-interval=-"
+      @client.connection.expects(:transmit).with(refused)
+        .raises(Tuber::UnexpectedResponse.from_status('OUT_OF_MEMORY', refused))
+
+      assert_raises(Tuber::OutOfMemoryError) { @cons.default(@key, interval: 500) }
+      assert_equal({ @key => "con-set #{@key} limit=4 if-limit=-" }, @client.connection.instance_variable_get(:@con_defaults))
+    end
+
+    it "keeps a default when another command is refused first" do
+      # The transmit healed the socket, and the server refused a replayed watch.
+      @client.connection.expects(:transmit)
+        .raises(Tuber::UnexpectedResponse.from_status('BAD_FORMAT', 'watch jobs 2'))
+
+      assert_raises(Tuber::BadFormatError) { @cons.default(@key, limit: 4) }
+      assert_equal({ @key => "con-set #{@key} limit=4 if-limit=-" }, @client.connection.instance_variable_get(:@con_defaults))
     end
 
     it "refuses, sending nothing, a set with nothing to set" do
@@ -105,7 +170,6 @@ describe Tuber::Cons do
         assert_raises(ArgumentError) { @cons.set(@key, interval: -1) }
         error = assert_raises(ArgumentError) { @cons.set(@key, interval: 0.5) }
         assert_match(/milliseconds/, error.message)
-        assert_raises(ArgumentError) { @cons.set(@key, interval: duration_of(0.0005)) }
         assert_raises(ArgumentError) { @cons.set(@key, interval: Float::INFINITY) }
         assert_raises(ArgumentError) { @cons.set(@key, limit: 1, if_interval: true) }
       end
@@ -252,6 +316,29 @@ describe Tuber::Cons do
 
       @beanstalk.connection.reconnect!
       assert_equal ["use #{@tube_name}", "con-set #{@key} interval=500 if-interval=-"], sent
+    end
+
+    it "skips a default refused on a reconnect, with a warning, and sends the rest" do
+      @cons.default(@key, limit: 4)
+      @cons.default(@key2, interval: 500)
+      [@key, @key2].each { |key| @other.cons.set(key, limit: nil, interval: nil) }
+      refuse_replay(@beanstalk.connection, "con-set #{@key} limit=4 if-limit=-")
+
+      assert_output(nil, /UNKNOWN_COMMAND .*#{Regexp.escape(@key)}'s settings weren't put back/) do
+        @beanstalk.connection.reconnect!
+      end
+      assert_nil @other.cons.stats(@key)
+      assert_equal 500, @other.cons.stats(@key2).interval
+    end
+
+    it "raises the error that made a put reconnect, not a refused default's" do
+      @cons.default(@key, limit: 4)
+      refuse_replay(@beanstalk.connection, "con-set #{@key} limit=4 if-limit=-")
+      @beanstalk.connection.connection.expects(:readline).raises(EOFError)
+
+      assert_output(nil, /UNKNOWN_COMMAND/) do
+        assert_raises(EOFError) { @beanstalk.connection.transmit("put 0 0 100 4\r\ndata") }
+      end
     end
 
     it "sends none on a connection that registered none" do
