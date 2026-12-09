@@ -3,7 +3,9 @@
 class Tuber
   # Reads the body of an OK reply. Every one the server sends is flat YAML:
   # `key: value` lines (stats, stats-job, stats-tube, stats-group) or
-  # `- item` lines (list-tubes, list-tubes-watched), after a `---` line.
+  # `- item` lines (list-tubes, list-tubes-watched), after a `---` line. Also
+  # reads the stats-job fields tuber puts on a RESERVED line (see
+  # .reserve_fields).
   #
   # A YAML loader guesses each bare value's type, so a key `12345` came back
   # an Integer, `yes` came back true and `2026-12-09` raised. This reads each
@@ -54,6 +56,32 @@ class Tuber
       end
 
       items || fields || (verb.start_with?('list-') ? [] : {})
+    end
+
+    # Reads the fields after the byte count of a RESERVED line, which tuber
+    # sends once the connection has asked with `reserve-meta on`: the job's
+    # stats-job keys and values, as `key=value` words. Each is split at its
+    # first `=`, and typed as stats-job's body would be, so a key that looks
+    # like a number or a date stays text.
+    #
+    # The server may add keys, and doesn't keep them in any order. Every one
+    # is kept, under the name it was sent with.
+    #
+    # @param [Array<String>] words The line's words after the byte count
+    # @return [Hash{String => String, Integer}, nil] nil when there are none
+    # @example
+    #   ReplyBody.reserve_fields(%w[tube=fetch pri=100 group=2026-12-09])
+    #     # => { "tube" => "fetch", "pri" => 100, "group" => "2026-12-09" }
+    def self.reserve_fields(words)
+      text_fields = TEXT_FIELDS['stats-job']
+      fields = nil
+      words.each do |word|
+        key, raw = word.split('=', 2)
+        next if raw.nil? || key.empty?
+
+        (fields ||= {})[key] = text_fields.include?(key) ? text(raw) : value(raw)
+      end
+      fields
     end
 
     # One `key: value` value, by how the server writes it.

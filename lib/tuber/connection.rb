@@ -59,6 +59,10 @@ class Tuber
     # keeps the transparent retry.
     NON_IDEMPOTENT_COMMANDS = %w[put put-batch delete delete-batch release bury touch touch-all kick kick-job].freeze
 
+    # Commands answered with RESERVED lines. Before a socket's first one the
+    # connection asks for the job's stats on them (see #_ask_for_reserve_meta).
+    RESERVE_COMMANDS = %w[reserve reserve-with-timeout reserve-job reserve-batch].freeze
+
     # Most jobs or ids a batch command takes on a server that doesn't report
     # its own limit in stats: every Tuber with reserve-batch and delete-batch
     # refuses more than 1000.
@@ -130,6 +134,7 @@ class Tuber
       @tubes_watched = ['default']
       @tube_weights = {}
       @reserve_mode = nil
+      @reserve_meta_socket = nil
 
       _connect(tries: config.connect_retries.to_i + 1,
                retry_interval: config.connect_retry_interval)
@@ -140,6 +145,9 @@ class Tuber
     end
 
     # Send commands to beanstalkd server via connection.
+    #
+    # A reserve's response has :reserve_stats when the server sent the job's
+    # stats with it (see #_ask_for_reserve_meta).
     #
     # @param [Hash{String => String, Number}>] options Retained for compatibility
     # @param [String] command Beanstalkd command
@@ -159,8 +167,12 @@ class Tuber
         @mutex.synchronize do
           _raise_not_connected! unless connection
 
+          _ask_for_reserve_meta if RESERVE_COMMANDS.include?(verb)
           _write(command + "\r\n", read_timeout: _read_timeout_for(command))
           res = connection.readline
+          # A caller that sends reserve-meta itself decides it for this
+          # socket: it isn't asked for again before the next reserve.
+          @reserve_meta_socket = connection if verb == 'reserve-meta'
           parse_response(command, res)
         end
       end
@@ -179,7 +191,8 @@ class Tuber
     #
     # @param [Integer] count Maximum number of jobs to reserve
     # @param [Integer] timeout Seconds to long-poll for the first job (nil = non-blocking)
-    # @return [Array<Hash>] Array of job hashes with :status, :id, :body keys
+    # @return [Array<Hash>] Array of job hashes with :status, :id, :body keys,
+    #   and :reserve_stats when the server sent the job's stats
     # @raise [Tuber::DeadlineSoonError] A reserved job's TTR is about to expire
     #
     def reserve_batch(count, timeout = nil)
@@ -189,6 +202,7 @@ class Tuber
           _raise_not_connected! unless connection
 
           cmd = timeout ? "reserve-batch #{count} #{timeout}" : "reserve-batch #{count}"
+          _ask_for_reserve_meta
           _write(cmd + "\r\n", read_timeout: _read_timeout_for(cmd))
 
           header = connection.readline.chomp
@@ -200,11 +214,14 @@ class Tuber
           # that raises partway would leave the rest of the reply unread, to
           # be read as the replies to later commands.
           frames = Array.new(actual_count_str.to_i) do
-            _, job_id, bytes_str = connection.readline.chomp.split(/\s/)
-            [job_id, _read_body(bytes_str.to_i, cmd)]
+            _, job_id, bytes_str, *fields = connection.readline.chomp.split(/\s/)
+            [job_id, _read_body(bytes_str.to_i, cmd), fields]
           end
-          frames.map do |job_id, body|
-            { status: "RESERVED", id: job_id, body: config.job_parser.call(body) }
+          frames.map do |job_id, body, fields|
+            res = { status: "RESERVED", id: job_id, body: config.job_parser.call(body) }
+            stats = ReplyBody.reserve_fields(fields)
+            res[:reserve_stats] = stats if stats
+            res
           end
         end
       end
@@ -546,7 +563,9 @@ class Tuber
     #
     # @param [String] cmd Beanstalk command transmitted
     # @param [String] res Telnet command response
-    # @return [Array<Hash{String => String, Number}>] Beanstalk response with `status`, `id`, `body`
+    # @return [Array<Hash{String => String, Number}>] Beanstalk response with
+    #   `status`, `id`, `body`, and for a RESERVED line with the job's stats
+    #   after its byte count, `reserve_stats`
     # @raise [Tuber::UnexpectedResponse] Response from beanstalk command was an error status
     # @example
     #  parse_response("delete 56", "DELETED 56\nFOO")
@@ -566,8 +585,11 @@ class Tuber
       end
       if ['OK','FOUND', 'RESERVED'].include?(status)
         # Read to the end of the reply before parsing it, so a parser that
-        # raises leaves nothing of it on the socket.
-        raw_body = _read_body(body_values[-1].to_i, cmd)
+        # raises leaves nothing of it on the socket. A RESERVED line can have
+        # the job's stats after its byte count, so its count is the third
+        # word, not the last.
+        bytes = status == 'RESERVED' ? body_values[2] : body_values[-1]
+        raw_body = _read_body(bytes.to_i, cmd)
         body = if status == 'OK'
           ReplyBody.parse(cmd, raw_body.force_encoding(Encoding::UTF_8))
         else
@@ -579,6 +601,10 @@ class Tuber
       response[:id] = id if id
       response[:body] = body if body
       response[:state] = body_values[2] if status == 'INSERTED' && body_values[2]
+      if status == 'RESERVED'
+        stats = ReplyBody.reserve_fields(body_values.drop(3))
+        response[:reserve_stats] = stats if stats
+      end
       response
     end
 
@@ -656,6 +682,23 @@ class Tuber
       raise ExpectedCrlfError.new('EXPECTED_CRLF', cmd) unless connection.read(2) == "\r\n"
 
       body
+    end
+
+    # Asks the server to put each job's stats on its RESERVED lines, with
+    # tuber's `reserve-meta on`: once per socket, before its first reserve.
+    # A worker then needs no stats-job to learn a job's tube, or how often it
+    # was tried. A connection that only puts never asks.
+    #
+    # It's the socket's setting, so a new socket asks again. Any reply but
+    # `RESERVE_META on` means jobs come without their stats, and Job asks
+    # stats-job for them, as it always did: an older tuber answers
+    # UNKNOWN_COMMAND, and beanstalkd BAD_FORMAT, reading the line as a
+    # `reserve` with something after it. Callers hold the mutex.
+    def _ask_for_reserve_meta
+      return if @reserve_meta_socket.equal?(connection)
+
+      _round_trip('reserve-meta on')
+      @reserve_meta_socket = connection
     end
 
     # Reads the server's stats and keeps the BATCH_LIMIT_FIELDS. Callers hold

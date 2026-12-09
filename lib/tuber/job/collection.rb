@@ -126,6 +126,11 @@ class Tuber
     # A handler may release, bury or delete its own job; the loop then leaves
     # the job as the handler left it.
     #
+    # From a tuber that sends each job's stats with it (see
+    # Tuber::Job#reserve_stats), the loop sends no stats-job to pick a job's
+    # handler, or to release or bury it. From beanstalkd or an older tuber,
+    # each of those costs one.
+    #
     # @param [Hash{String => Integer}] options Settings for processing
     # @option options [Integer] release_delay Delay in seconds before to make job ready again
     # @option options [Integer] reserve_timeout Number of seconds to wait for a job before checking a different server
@@ -145,9 +150,15 @@ class Tuber
             # undo what it did.
             @current_job.delete unless @current_job.settled?
           rescue *processor[:retry_on]
-            stats = @current_job.stats
-            if stats.releases < processor[:max_retries]
-              @current_job.release(:pri => stats.pri, :delay => release_delay)
+            # A job the handler settled before raising is left as it left it.
+            # One still held has the stats it was reserved with, if the
+            # server sent them: only the holder can release it, or change its
+            # pri.
+            unless @current_job.settled?
+              stats = @current_job.reserve_stats || @current_job.stats
+              if stats.releases < processor[:max_retries]
+                @current_job.release(:pri => stats.pri, :delay => release_delay)
+              end
             end
           end
         rescue AbortProcessingError

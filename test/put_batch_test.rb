@@ -415,6 +415,7 @@ describe "batch command limits, against scripted replies" do
     @writes = writes = []
     @conn.connection.stubs(:write).with { |data| writes << data.to_s; true }
     @conn.connection.stubs(:readline).returns("RESERVED_BATCH 0\r\n")
+    without_reserve_meta(@client) # these are about the reserve-batch alone
   end
 
   after do

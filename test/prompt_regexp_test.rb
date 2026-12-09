@@ -21,6 +21,9 @@ describe "Reading from socket client" do
             client.print "OK #{7+@tube_name.size}\r\n---\n- #{@tube_name}\n\r\n"
           when /watch #{@tube_name}/i
             client.print "WATCHING 1\r\n"
+          when /\Areserve-meta /
+            # As beanstalkd answers it: a reserve with something after it.
+            client.print "BAD_FORMAT\r\n"
           when /reserve/i
             client.print "RESERVED 17 25\r\n"
             client.print "[first part]"

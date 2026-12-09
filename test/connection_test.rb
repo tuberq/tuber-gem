@@ -1207,6 +1207,112 @@ describe Tuber::Connection do
     end
   end # OUT_OF_STORAGE
 
+  # tuber puts each job's stats on its RESERVED line once the connection has
+  # sent `reserve-meta on` (tuberq/tuber#11), and the connection sends it
+  # before a socket's first reserve.
+  describe 'for reserve-meta' do
+    before do
+      require_reserve_meta!
+      @beanstalk = Tuber.new(tuber_address) # cleared by the suite's teardown
+      @bc = @beanstalk.connection
+      @tube = @beanstalk.tubes["gemtest.meta.#{rand(1 << 30)}"]
+      @beanstalk.tubes.watch!(@tube.name)
+    end
+
+    after do
+      @beanstalk.close if @beanstalk # nil when the server hasn't reserve-meta
+    end
+
+    # How often the server has been sent reserve-meta, by any connection.
+    def asked
+      @bc.transmit('stats')[:body]['cmd-reserve-meta']
+    end
+
+    it "puts the job's stats on a reserved job, and reads its body whole" do
+      id = @tube.put("hello", pri: 100, ttr: 120, grp: 'import')[:id]
+
+      res = @bc.transmit('reserve-with-timeout 0')
+
+      assert_equal id, res[:id]
+      assert_equal 'hello', res[:body]
+      stats = res[:reserve_stats]
+      assert_equal @tube.name, stats['tube']
+      assert_equal 100, stats['pri']
+      assert_equal 120, stats['ttr']
+      assert_equal 1, stats['reserves']
+      assert_equal 'import', stats['group']
+      assert_equal({ status: 'USING', id: @tube.name }, @bc.transmit('list-tube-used'))
+    end
+
+    it "puts them on every job of a reserve-batch" do
+      ids = %w[one two three].map { |body| @tube.put(body)[:id] }
+
+      jobs = @bc.reserve_batch(3)
+
+      assert_equal ids, jobs.map { |job| job[:id] }
+      assert_equal %w[one two three], jobs.map { |job| job[:body] }
+      assert_equal [@tube.name] * 3, jobs.map { |job| job[:reserve_stats]['tube'] }
+    end
+
+    it "puts them on a job reserved by id" do
+      id = @tube.put('by id')[:id]
+
+      assert_equal @tube.name, @bc.transmit("reserve-job #{id}")[:reserve_stats]['tube']
+    end
+
+    it "asks once per socket, before its first reserve" do
+      3.times { |i| @tube.put("job #{i}") }
+      before = asked
+
+      2.times { @bc.transmit('reserve-with-timeout 0') }
+      assert_equal before + 1, asked
+
+      @bc.reconnect! # the server releases the jobs the old socket held
+      refute_nil @bc.transmit('reserve-with-timeout 0')[:reserve_stats]
+      assert_equal before + 2, asked
+    end
+
+    it "never asks on a connection that only puts" do
+      before = asked
+      @tube.put('only put')
+      assert_equal before, asked
+    end
+
+    it "leaves them off on a socket where the caller turned them off" do
+      @bc.transmit('reserve-meta off')
+      @tube.put('plain')
+
+      res = @bc.transmit('reserve-with-timeout 0')
+
+      assert_equal 'plain', res[:body]
+      assert_nil res[:reserve_stats]
+    end
+  end # reserve-meta
+
+  describe 'for a server without reserve-meta' do
+    before do
+      @beanstalk = Tuber.new(tuber_address) # cleared by the suite's teardown
+      @tube = @beanstalk.tubes["gemtest.nometa.#{rand(1 << 30)}"]
+    end
+
+    after do
+      @beanstalk.close
+    end
+
+    it "takes any reply but RESERVE_META on to mean jobs come without their stats" do
+      # beanstalkd answers BAD_FORMAT: it reads the line as a reserve with
+      # something after it. An older tuber answers UNKNOWN_COMMAND.
+      @beanstalk.connection.expects(:_round_trip).with('reserve-meta on').once.returns('BAD_FORMAT')
+      @tube.put('plain')
+
+      job = @tube.reserve(0)
+
+      assert_equal 'plain', job.body
+      assert_nil job.reserve_stats
+      assert_equal @tube.name, job.tube # from stats-job
+    end
+  end # server without reserve-meta
+
   describe 'for a job_parser that raises' do
     # A parser that raised partway through a reply left the rest of it on the
     # socket: the CRLF after the body, and for reserve-batch every job after

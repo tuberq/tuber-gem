@@ -78,6 +78,32 @@ class MiniTest::Unit::TestCase
     skip "requires a Tuber server with put-batch" unless $tuber_put_batch
   end
 
+  # Skips the current test unless the server puts each job's stats on its
+  # RESERVED line once asked with `reserve-meta on` (tuberq/tuber#11). An
+  # older tuber answers UNKNOWN_COMMAND.
+  def require_reserve_meta!
+    require_tuber!
+    if $tuber_reserve_meta.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        client.connection.transmit('reserve-meta on')
+        $tuber_reserve_meta = true
+      rescue Tuber::UnknownCommandError
+        $tuber_reserve_meta = false
+      ensure
+        client.close
+      end
+    end
+    skip "requires a Tuber server with reserve-meta" unless $tuber_reserve_meta
+  end
+
+  # Keeps +client+ from asking for each job's stats on its RESERVED line, so
+  # its jobs come without them, as from beanstalkd or an older tuber,
+  # whatever the server.
+  def without_reserve_meta(client=nil)
+    (client || @beanstalk).connection.stubs(:_ask_for_reserve_meta)
+  end
+
   # Makes +client+'s connection see the server's batch limits with
   # +overrides+ applied: reads the real ones, stubs the read, and reconnects
   # so they're read again. Returns the limits it will see.

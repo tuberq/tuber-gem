@@ -172,17 +172,21 @@ describe Tuber::Jobs do
     end
   end # process! on a hyphenated tube
 
+  # The commands from the first reserve on: those before it (watch, ignore)
+  # are set-up.
+  def commands_from_reserve(sent)
+    sent.drop_while { |command| command != 'reserve' }
+  end
+
   # Each command is a round trip to the server, so process! should send only
-  # the ones it needs. Commands before the reserve (watch, ignore) are set-up.
+  # the ones it needs. Jobs come without their stats here, as from beanstalkd
+  # or an older tuber, so process! asks stats-job for them.
   describe "for process! round trips" do
     before do
       cleanup_tubes!(['tube_trips'])
       @trips = @beanstalk.tubes.find('tube_trips')
       @ids = []
-    end
-
-    def commands_from_reserve(sent)
-      sent.drop_while { |command| command != 'reserve' }
+      without_reserve_meta
     end
 
     it "should send reserve, stats-job and delete for a successful job" do
@@ -225,6 +229,55 @@ describe Tuber::Jobs do
     end
   end # process! round trips
 
+  # A tuber that sends each job's stats with it saves process! every
+  # stats-job: the tube that picks the handler, the count of releases and the
+  # pri all come with the job.
+  describe "for process! round trips with the job's stats" do
+    before do
+      require_reserve_meta!
+      cleanup_tubes!(['tube_trips'])
+      @trips = @beanstalk.tubes.find('tube_trips')
+      @ids = []
+    end
+
+    it "should send only reserve and delete for a successful job" do
+      @jobs.register('tube_trips') { |job| @ids << job.id; @jobs.stop! }
+      @trips.put "trips success"
+      sent = record_commands
+      @jobs.process!
+      id = @ids.first
+      assert_equal ['reserve', "delete #{id}"], commands_from_reserve(sent)
+    end
+
+    it "should release a job for retry without asking for its stats" do
+      @jobs.register('tube_trips', :retry_on => [Timeout::Error]) do |job|
+        @ids << job.id
+        @jobs.stop!
+        raise Timeout::Error
+      end
+      @trips.put "trips retry", :pri => 100
+      sent = record_commands
+      @jobs.process!(:release_delay => 0)
+      id = @ids.first
+      assert_equal ['reserve', "release #{id} 100 0"], commands_from_reserve(sent)
+      assert_equal 1, @trips.stats.current_jobs_ready
+    end
+
+    it "should bury a job without asking for its stats" do
+      @jobs.register('tube_trips') do |job|
+        @ids << job.id
+        @jobs.stop!
+        raise RuntimeError
+      end
+      @trips.put "trips bury", :pri => 100
+      sent = record_commands
+      @jobs.process!
+      id = @ids.first
+      assert_equal ['reserve', "bury #{id} 100"], commands_from_reserve(sent)
+      assert_equal 1, @trips.stats.current_jobs_buried
+    end
+  end # process! round trips with the job's stats
+
   # A handler may settle its own job: release it for a retry, bury it, or
   # delete it. process! must leave the job as the handler left it.
   describe "for process! with a handler that settles its job" do
@@ -247,6 +300,27 @@ describe Tuber::Jobs do
       refute_nil @settle.peek(:delayed), "the delayed job was deleted"
     end
 
+    it "should keep a job the handler released before raising for a retry" do
+      # The loop released the job again for the retry, which raised
+      # JobNotReserved, so it reserved again without checking stop?, and
+      # blocked until the job came back. Its own connection, so a blocked
+      # reserve doesn't hold up teardown.
+      worker = Tuber.new(tuber_address)
+      jobs = Tuber::Jobs.new(worker)
+      jobs.register('tube_settle', :retry_on => [Timeout::Error]) do |job|
+        job.release(:delay => 30)
+        jobs.stop!
+        raise Timeout::Error
+      end
+      @settle.put "settle release then raise"
+      begin
+        Timeout.timeout(5) { jobs.process!(:release_delay => 0) }
+      ensure
+        worker.close
+      end
+      refute_nil @settle.peek(:delayed), "the job was released again, without its delay"
+    end
+
     it "should keep a job the handler buried" do
       @jobs.register('tube_settle') { |job| job.bury; @jobs.stop! }
       @settle.put "settle bury"
@@ -262,6 +336,7 @@ describe Tuber::Jobs do
       ids = []
       jobs.register('tube_settle') { |job| ids << job.id; job.delete; jobs.stop! }
       @settle.put "settle delete"
+      without_reserve_meta(worker) # so the job's tube comes from stats-job
       sent = record_commands(worker)
       begin
         Timeout.timeout(5) { jobs.process! }

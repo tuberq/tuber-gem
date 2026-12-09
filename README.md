@@ -301,12 +301,21 @@ job = @tuber.tubes.reserve(5)   # wait up to 5 seconds
 puts job.body
 puts job.tube
 puts job.stats.state  # => 'reserved'
+puts job.reserve_stats.releases  # => 2, as of the reserve (Tuber 0.20.0+)
 
 job.touch    # extend ttr
 job.delete   # success
 job.release delay: 5  # retry later
 job.bury     # set aside for inspection
 ```
+
+From Tuber 0.20.0, a reserved job comes with its stats, `job.reserve_stats`:
+the connection asks for them with `reserve-meta on` before its first reserve.
+While you hold the job, `tube`, `ttr`, `pri` and `delay` come from them, and so
+do the pri and delay `release` and `bury` default to, so none of those asks the
+server with `stats-job`. They're as of the reserve: `job.stats` still asks, for
+the job's stats now. From beanstalkd or an older Tuber, `reserve_stats` is nil
+and each of those asks `stats-job`, as before.
 
 #### Peeking and kicking
 
@@ -336,6 +345,8 @@ end
 ```
 
 The loop reserves a job, calls the matching handler, then: deletes on success, releases on `retry_on` errors, and buries on other exceptions. A handler that releases, buries or deletes its own job keeps that choice: the loop leaves the job alone. Raise `AbortProcessingError` to stop the loop.
+
+From Tuber 0.20.0 a job costs the loop two round trips: the reserve, and the delete, release or bury. The tube that picks the handler, and the release count and pri a retry needs, come with the job. From beanstalkd or an older Tuber, each of those costs a `stats-job` as well.
 
 ### Job Dependencies (Tuber only)
 

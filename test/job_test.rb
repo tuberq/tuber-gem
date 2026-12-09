@@ -91,6 +91,7 @@ describe Tuber::Job do
     end
 
     it "should fetch stats once when given only a delay" do
+      without_reserve_meta
       job = @tube.reserve
       sent = record_commands
       job.release :delay => 0
@@ -217,6 +218,61 @@ describe Tuber::Job do
       assert !@job.exists?
     end
   end # exists?
+
+  # tuber sends each job's stats with it once the connection has asked,
+  # which it does before its first reserve.
+  describe "for a job reserved with its stats" do
+    before do
+      require_reserve_meta!
+      @tube.clear
+      @tube.put 'with stats', :pri => 5, :ttr => 30
+      @job = @tube.reserve
+    end
+
+    it "should keep the stats it was reserved with" do
+      assert_equal 'tube', @job.reserve_stats.tube
+      assert_equal 5, @job.reserve_stats.pri
+      assert_equal 1, @job.reserve_stats.reserves
+      assert_equal 0, @job.reserve_stats.releases
+    end
+
+    it "should not ask the server for its tube, ttr, pri or delay" do
+      sent = record_commands
+      assert_equal ['tube', 30, 5, 0], [@job.tube, @job.ttr, @job.pri, @job.delay]
+      assert_equal [], sent
+    end
+
+    it "should release with the pri and delay it was reserved with, without asking" do
+      sent = record_commands
+      @job.release
+      assert_equal ["release #{@job.id} 5 0"], sent
+    end
+
+    it "should bury with the pri it was reserved with, without asking" do
+      sent = record_commands
+      @job.bury
+      assert_equal ["bury #{@job.id} 5"], sent
+    end
+
+    it "should ask the server for its pri once it has released the job" do
+      @job.release(:pri => 7, :delay => 0)
+      assert_equal 7, @job.pri
+    end
+  end # job reserved with its stats
+
+  describe "for #reserve_stats" do
+    it "should be nil for a peeked job" do
+      @tube.put 'peeked'
+      assert_nil @tube.peek(:ready).reserve_stats
+    end
+
+    it "should be nil for a job reserved without them" do
+      without_reserve_meta
+      @tube.clear
+      @tube.put 'plain'
+      assert_nil @tube.reserve.reserve_stats
+    end
+  end # reserve_stats
 
   describe "for #tube" do
     before do

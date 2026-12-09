@@ -12,6 +12,49 @@ describe Tuber::ReplyBody do
     Tuber::ReplyBody.parse(command, body)
   end
 
+  # The stats-job fields tuber puts after a RESERVED line's byte count once
+  # the connection has sent `reserve-meta on`.
+  describe "for the fields of a RESERVED line" do
+    def fields(words)
+      Tuber::ReplyBody.reserve_fields(words.split(' '))
+    end
+
+    it "reads the counts as numbers, and the tube and tags as text" do
+      f = fields("tube=maintenance-x pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0 " \
+                 "disconnects=0 releases=2 buries=0 kicks=0 idempotency-key=12345 " \
+                 "idempotency-ttl=300 group=2026-12-09 after-group=yes concurrency-key=true " \
+                 "concurrency-limit=2")
+
+      assert_equal "maintenance-x", f['tube']
+      assert_equal 100, f['pri']
+      assert_equal 120, f['ttr']
+      assert_equal 2, f['releases']
+      assert_equal "12345", f['idempotency-key']
+      assert_equal 300, f['idempotency-ttl']
+      assert_equal "2026-12-09", f['group']
+      assert_equal "yes", f['after-group']
+      assert_equal "true", f['concurrency-key']
+      assert_equal 2, f['concurrency-limit']
+    end
+
+    it "keeps keys it doesn't know, in any order" do
+      assert_equal({ "ready-time" => 1765300000, "tube" => "fetch" },
+        fields("ready-time=1765300000 tube=fetch"))
+    end
+
+    it "splits each field at its first =" do
+      assert_equal({ "tube" => "fetch", "future" => "a=b" }, fields("tube=fetch future=a=b"))
+    end
+
+    it "skips a word that isn't key=value" do
+      assert_equal({ "tube" => "fetch" }, fields("stray tube=fetch =odd"))
+    end
+
+    it "is nil for a line without fields" do
+      assert_nil fields("")
+    end
+  end
+
   describe "for stats-job" do
     # tuber up to 0.17 sends the keys bare.
     before do
