@@ -49,6 +49,27 @@ describe "Tuber::Errors" do
     assert_equal 'list-schedules', err.cmd
   end
 
+  it 'should tag an error with what got in, keeping its class' do
+    error = EOFError.new("end of file reached")
+    tagged = Tuber::PutBatchFailure.tag(error, [{status: "INSERTED", id: "1"}], 2)
+
+    assert_same error, tagged
+    assert_kind_of Tuber::PutBatchFailure, tagged
+    assert_equal EOFError, tagged.class
+    assert_equal [{status: "INSERTED", id: "1"}], tagged.inserted
+    assert_equal 2, tagged.in_doubt
+  end
+
+  it 'should replace what a tagged error said when tagged again' do
+    # A wrapper that sends twice counts the second call's failure from its
+    # own first job.
+    error = Tuber::PutBatchFailure.tag(EOFError.new("end of file reached"), [{status: "INSERTED", id: "3"}], 1)
+    Tuber::PutBatchFailure.tag(error, [{status: "INSERTED", id: "1"}, {status: "INSERTED", id: "3"}], 0)
+
+    assert_equal %w[1 3], error.inserted.map { |r| r[:id] }
+    assert_equal 0, error.in_doubt
+  end
+
   it 'should not take a status for a class outside the gem, or for no class' do
     # STANDARD named ::StandardError, found through Object, which can't be
     # built from a status. An empty or odd status names no class at all.

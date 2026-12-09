@@ -4,6 +4,10 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+* `Tuber::PutBatchFailure.tag(error, inserted, in_doubt)` is public. A wrapper that sends jobs over more than one `put_batch` call uses it to count what got in from its own first job before raising the last call's error, and a test uses it to make the error a failed `put_batch` would raise. Apps did both while it was marked private. It keeps the error's class, changes the error instead of copying it, and replaces the counts of an error that is already tagged.
+
 ## 0.13.0 (December 9 2026)
 
 `put_batch` says which jobs got in when it fails, so a caller can send

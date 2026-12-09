@@ -107,10 +107,38 @@ class Tuber
     #   @return [Integer] how many jobs after those may have got in
     attr_reader :inserted, :in_doubt
 
-    # Tags +error+ with what the call it ended got done.
+    # Tags +error+ with what the call it ended got done: the results of the
+    # jobs that got in, and how many after those may have. Tube#put_batch
+    # tags every error it raises this way.
     #
+    # Call it yourself to make the error a put_batch would raise: in a
+    # wrapper that sends jobs over more than one call, to count what got in
+    # from the first of its own jobs, not the first of the last call's; or
+    # in a test, to stand in for a failed put_batch.
+    #
+    # +error+ keeps its class, so a rescue that caught it before still does.
+    # It is changed, not copied. Tagging an error that is already tagged
+    # replaces what it said.
+    #
+    # @param [Exception] error the error to tag
+    # @param [Array<Hash>] inserted the results of the jobs that got in, in
+    #   order, each what Tube#put returns
+    # @param [Integer] in_doubt how many jobs after those may have got in
     # @return [Exception] +error+
-    # @api private
+    # @example A second send, counted from the first job
+    #   begin
+    #     tube.put_batch(jobs)
+    #   rescue Tuber::PutBatchFailure => e
+    #     # Every job has an idp: key, so the ones in doubt can go again.
+    #     begin
+    #       e.inserted + tube.put_batch(jobs.drop(e.inserted.size))
+    #     rescue Tuber::PutBatchFailure => again
+    #       raise Tuber::PutBatchFailure.tag(again, e.inserted + again.inserted, again.in_doubt)
+    #     end
+    #   end
+    # @example A failure in a test
+    #   Tuber::PutBatchFailure.tag(EOFError.new("end of file reached"), [{status: "INSERTED", id: "1"}], 1)
+    # @api public
     def self.tag(error, inserted, in_doubt)
       error.extend(self)
       error.instance_variable_set(:@inserted, inserted)

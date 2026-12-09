@@ -284,6 +284,11 @@ end
 
 Jobs with `idp:` keys can be sent again from the first one in doubt,
 `jobs.drop(e.inserted.size)`: the server takes each key only once.
+
+A wrapper that sends the jobs over more than one call can say what got in
+across them with `Tuber::PutBatchFailure.tag(error, inserted, in_doubt)`, which
+replaces what the error says and returns it. Tests can use it to make the
+error a failed `put_batch` would raise.
 - Each job is a pair even without options (`["body"]`): a Hash can't stand for a
   job, because bodies can be Hashes too.
 
