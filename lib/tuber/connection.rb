@@ -435,6 +435,15 @@ class Tuber
     # Tuber::Configuration#connect_retries) and starts with no tube state, so
     # the caller has to re-watch and re-weight everything by hand.
     #
+    # It waits for a command another thread has in progress on this
+    # connection, so that nothing goes out on the new socket before its tube
+    # state. A plain reserve is in progress until a job arrives, so calling
+    # this from another thread won't free a worker blocked in one. There's
+    # no need: a reserve on a server that vanished fails once keepalive
+    # gives up on it, about a minute with the defaults (see
+    # Tuber::Configuration#keepalive), and the connection reconnects by
+    # itself once the server is back.
+    #
     # @param [Integer, nil] tries Maximum number of connect attempts, nil for
     #   the configured default (see Tuber::Configuration#connect_retries)
     # @param [Numeric, nil] retry_interval Seconds to wait between attempts,
