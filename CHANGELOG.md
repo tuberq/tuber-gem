@@ -4,6 +4,23 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## 0.13.0 (December 9 2026)
+
+`put_batch` says which jobs got in when it fails, so a caller can send
+again only the ones that never went. And fixes from a review of the
+connection: a job the parser couldn't read no longer throws every later
+reply out of step, and `close` holds while another thread is reconnecting.
+
+* Add `Tuber::PutBatchFailure`. Every error `put_batch` raises that the server or the connection caused is tagged with it, and keeps its class: `inserted` holds the results of the jobs that got in, as it did for a refusal, and the new `in_doubt` says how many after those may have. A dropped connection raised a bare socket error, or `Tuber::NotConnected` when the reconnect after it failed, with nothing to say that the chunks before the one in flight had got in. A 3000-job call that dropped in its last chunk left the caller to send all 3000 again and duplicate 2000, or none and lose up to 1000. Now only the chunk whose reply was lost is in doubt (the one `put`, where the server has no `put-batch`), and `jobs.drop(e.inserted.size + e.in_doubt)` were never sent. A refusal has nothing in doubt, and neither does a reconnect that failed before anything was sent. `rescue Tuber::PutBatchFailure` catches them all, and `rescue EOFError` and the like still work.
+* `UnexpectedResponse#inserted=`, which was private, is gone.
+* `reconnect!` says that it waits for a command another thread has in progress on the connection, as it has since 0.12.0: called from another thread, it won't free a worker blocked in a plain `reserve`. Keepalive does that for a server that vanished.
+* Fix a job the `job_parser` couldn't parse throwing every later reply out of step. The parser ran before the end of the reply was read, so the CRLF after the body, and for `reserve_batch` every job after the bad one, stayed on the socket. Each later command then read the previous one's leftovers as its reply: a `delete` came back as `{status: nil}`, and its own `DELETED` was read by the command after it. The whole reply is now read before any of it is parsed, so the error is raised and the connection keeps working.
+* Fix `close` not holding while another thread was reconnecting. A command that found its socket dead during a shutdown kept retrying its connect, and once the server was back it reconnected, replayed the tube state and sent itself again, on a connection the app had closed. It now raises `Tuber::NotConnected` and the connection stays closed.
+* Fix a thread's command failing with `NoMethodError` or a raw `IOError` when another thread on the same connection gave up on a draining server. The socket was dropped from under the command while it waited for its reply. Giving up now waits for that command to finish.
+* Fix `put` refusing a body that isn't valid in its own encoding, such as a binary file read as UTF-8 (`ArgumentError: invalid byte sequence in UTF-8`), or one in an encoding ASCII can't mix with, such as UTF-16 (`Encoding::CompatibilityError`). Nothing was sent, while `put_batch` took the same body. Bodies now go as their bytes, as `put_batch`'s always have, and so does any command given to `transmit`.
+* Fix a reply status the gem has no error class for raising `NameError` instead of `Tuber::UnexpectedResponse`. A status a newer server added, in reply to `reserve_batch`, `delete_batch`, `schedules.list` or `schedules.stats`, escaped `rescue Tuber::UnexpectedResponse`. It is now a plain `UnexpectedResponse` with that status.
+* A reconnect that fails for a reason other than the server being unreachable, such as `Errno::EADDRNOTAVAIL` with the local ports used up, raises `Tuber::NotConnected` naming it, as `Tuber.new` does, instead of the raw error. Since 0.12.0 that reconnect can run before any command on a connection that was lost.
+
 ## 0.12.1 (December 9 2026)
 
 * Fix `put_batch` leaving a client dead after it gave up. When the server kept answering `DRAINING`, or answered a `put-batch` with a job count the gem couldn't read past, `put_batch` closed the connection as `close` does, so every later command raised `Tuber::NotConnected` until `reconnect!`. It now drops the socket, as `put` has since 0.12.0, and the next command reconnects.

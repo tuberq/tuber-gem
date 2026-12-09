@@ -159,6 +159,11 @@ back to FIFO if it forgets the reserve mode. `reconnect!` replays all of it.
 It takes the same budget as the config, overridable per call:
 `@tuber.reconnect!(tries: 30, retry_interval: 2)`.
 
+`reconnect!` waits for a command another thread has in progress on the
+connection, and a plain `reserve` is in progress until a job arrives, so it
+won't free a worker blocked in one. Keepalive does that: a `reserve` on a server
+that vanished fails after about a minute with the defaults.
+
 ### Tubes
 
 Tubes are named work queues. Jobs are `put` into the used tube and `reserve`d from watched tubes. Each tube has a _ready_, _delayed_, and _buried_ queue.
@@ -257,9 +262,28 @@ end
   it, before any job is sent.
 - A job with an option `put` would refuse raises `ArgumentError`, before any
   job is sent.
-- If the connection drops, the socket error is raised and nothing is resent, as
-  for `put`: the last chunk sent may or may not have got in. Jobs with `idp:`
-  keys can safely be sent again whole.
+- If the connection drops, the socket error is raised (or `Tuber::NotConnected`,
+  if the reconnect after it fails) and nothing is resent, as for `put`: the
+  jobs sent last may or may not have got in.
+
+Every error `put_batch` raises that the server or the connection caused is
+tagged `Tuber::PutBatchFailure`, keeping its class. Its `inserted` holds the
+results of the jobs that got in, and its `in_doubt` how many after those may
+have: the chunk whose reply was lost when the connection dropped, or the one
+`put` where the server has no `put-batch`, and 0 otherwise. The jobs after those
+were never sent:
+
+```ruby
+begin
+  @tube.put_batch(jobs)
+rescue Tuber::PutBatchFailure => e
+  retry_later(jobs.drop(e.inserted.size + e.in_doubt))      # never sent
+  check_by_hand(jobs.drop(e.inserted.size).first(e.in_doubt)) # may be in already
+end
+```
+
+Jobs with `idp:` keys can be sent again from the first one in doubt,
+`jobs.drop(e.inserted.size)`: the server takes each key only once.
 - Each job is a pair even without options (`["body"]`): a Hash can't stand for a
   job, because bodies can be Hashes too.
 
@@ -640,9 +664,10 @@ end
 | Tuber::JobTooBigError     | A body is over the server's `max-job-size`. |
 | Tuber::ScheduleSyncError  | Tuber refused a schedule sync; see Recurring Schedules. |
 
-An error raised by `put_batch` carries `inserted`, the results of the jobs that
-got in before the refusal (see Inserting many jobs). It is nil on an error from
-any other call.
+An error raised by `put_batch` is tagged `Tuber::PutBatchFailure`, with
+`inserted`, the results of the jobs that got in, and `in_doubt`, how many after
+those may have (see Inserting many jobs). `inserted` is nil on an
+`UnexpectedResponse` from any other call.
 
 See the [Tuber protocol](https://github.com/tuberq/tuber/blob/main/docs/protocol.md) (a superset of the [beanstalk protocol](https://github.com/beanstalkd/beanstalkd/blob/master/doc/protocol.txt)) for additional error types.
 
