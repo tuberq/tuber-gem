@@ -52,18 +52,24 @@ class Tuber
 
     # Translate beanstalkd error status to ruby Exeception
     #
+    # A status with no error class of its own, such as one a newer server
+    # added, is a plain UnexpectedResponse, so `rescue
+    # Tuber::UnexpectedResponse` still catches it.
+    #
     # @param [String] status Beanstalkd error status
     # @param [String] cmd Beanstalkd request command
     #
     # @return [Tuber::UnexpectedResponse] Exception for the status provided
     # @example
-    #   Tuber::UnexpectedResponse.new('NOT_FOUND', 'bury 123')
+    #   Tuber::UnexpectedResponse.from_status('NOT_FOUND', 'bury 123') # => #<Tuber::NotFoundError>
+    #   Tuber::UnexpectedResponse.from_status('BAD_OWNER', 'list-schedules') # => #<Tuber::UnexpectedResponse>
     #
     def self.from_status(status, cmd)
-      error_klazz_name = status.split('_').map { |w| w.capitalize }.join
-      error_klazz_name << "Error" unless error_klazz_name =~ /Error$/
-      error_klazz = Tuber.const_get(error_klazz_name)
-      error_klazz.new(status, cmd)
+      name = status.to_s.split('_').map(&:capitalize).join
+      name << "Error" unless name.end_with?("Error")
+      klass = Tuber.const_get(name, false) if name.match?(/\A[A-Z]\w*\z/) && Tuber.const_defined?(name, false)
+      klass = UnexpectedResponse unless klass.is_a?(Class) && klass <= UnexpectedResponse
+      klass.new(status, cmd)
     end
   end
 

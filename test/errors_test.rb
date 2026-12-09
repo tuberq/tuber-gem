@@ -39,4 +39,21 @@ describe "Tuber::Errors" do
     assert_equal 'OutOfStorageError', @klazz.class.name.split('::').last
     assert_equal 'OUT_OF_STORAGE', @klazz.status
   end
+
+  it 'should give a status with no error class a plain UnexpectedResponse' do
+    # It raised NameError: uninitialized constant Tuber::BadOwnerError, which
+    # `rescue Tuber::UnexpectedResponse` doesn't catch.
+    err = Tuber::UnexpectedResponse.from_status("BAD_OWNER", "list-schedules")
+    assert_equal Tuber::UnexpectedResponse, err.class
+    assert_equal 'BAD_OWNER', err.status
+    assert_equal 'list-schedules', err.cmd
+  end
+
+  it 'should not take a status for a class outside the gem, or for no class' do
+    # STANDARD named ::StandardError, found through Object, which can't be
+    # built from a status. An empty or odd status names no class at all.
+    ["STANDARD", "RUNTIME", "", nil, "WEIRD-STATUS"].each do |status|
+      assert_equal Tuber::UnexpectedResponse, Tuber::UnexpectedResponse.from_status(status, "x").class, status.inspect
+    end
+  end
 end
