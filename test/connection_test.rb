@@ -483,6 +483,18 @@ describe Tuber::Connection do
       bc.close if bc
     end
 
+    it "drops the socket under the lock after giving up on a draining server" do
+      # Dropped without it, the socket went from under another thread's
+      # command between its write and its reply: a NoMethodError on nil or
+      # a raw IOError instead of a reply.
+      held = record_drops(@bc)
+      TCPSocket.any_instance.stubs(:readline).
+        raises(Tuber::UnexpectedResponse.from_status("DRAINING", "delete 56"))
+
+      assert_raises(Tuber::DrainingError) { @bc.transmit "delete 56", retry_interval: 0.01 }
+      assert_equal [true], held
+    end
+
     it "should fail after exceeding reconnect max retries" do
       # next connection attempts should fail
       TCPSocket.stubs(:new).times(3).raises(Errno::ECONNREFUSED.new)

@@ -251,6 +251,14 @@ describe "Tuber::Tube#put_batch sending put-batch" do
     assert_nil @conn.connection # dropped, as after a put that stays draining
   end
 
+  it "drops the socket under the lock when it gives up on a draining server" do
+    held = record_drops(@conn)
+    @conn.stubs(:sleep)
+    replies "INSERTED_BATCH 1", "DRAINING", "INSERTED_BATCH 1", "DRAINING", "INSERTED_BATCH 1", "DRAINING"
+    assert_raises(Tuber::DrainingError) { @tube.put_batch([["a"]]) }
+    assert_equal [true], held
+  end
+
   it "reconnects on the next command after giving up on a draining server" do
     # Giving up used to close the connection as #close does, so every later
     # command raised NotConnected until reconnect!.

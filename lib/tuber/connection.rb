@@ -277,7 +277,9 @@ class Tuber
         # from the refused job, as #_with_retry does for a put.
         draining_tries -= 1
         if draining_tries.zero?
-          _drop_socket # not #close: the next command reconnects
+          # Not #close: the next command reconnects. Under the lock, so as
+          # not to cut off another thread's command waiting on its reply.
+          @mutex.synchronize { _drop_socket }
           raise DrainingError.new(status, cmd)
         end
         sleep(DEFAULT_RETRY_INTERVAL)
@@ -826,7 +828,9 @@ class Tuber
       rescue Tuber::DrainingError
         tries -= 1
         if tries.zero?
-          _drop_socket # not #close: the next command reconnects
+          # Not #close: the next command reconnects. Under the lock, so as
+          # not to cut off another thread's command waiting on its reply.
+          @mutex.synchronize { _drop_socket }
           raise
         end
         sleep(retry_interval || DEFAULT_RETRY_INTERVAL)

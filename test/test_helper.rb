@@ -126,6 +126,24 @@ class MiniTest::Unit::TestCase
     sent
   end
 
+  # Records, each time +conn+ drops its socket, whether the dropping thread
+  # held the connection's lock. Returns the array the answers go into.
+  #
+  # @example
+  #   held = record_drops(conn)
+  #   ... # something that drops the socket
+  #   held # => [true]
+  #
+  def record_drops(conn)
+    mutex = conn.instance_variable_get(:@mutex)
+    held = []
+    conn.singleton_class.prepend(Module.new do
+      define_method(:_drop_socket) { held << mutex.owned?; super() }
+      private :_drop_socket
+    end)
+    held
+  end
+
   # Cleans up all jobs from specific tubes
   #
   # @example
