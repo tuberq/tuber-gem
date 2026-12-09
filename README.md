@@ -436,7 +436,10 @@ is 2000.
 `if_limit:` and `if_interval:` make it a compare-and-set against the values in
 force, so a worker that's throttled can back off without ten workers each
 doubling the interval. A reserved job carries the values in force, so each
-worker sends the one it saw, and all but the first get `applied?` false:
+worker sends the one it saw, and all but the first get `applied?` false. 0 is
+"no interval" there as everywhere, and `if_limit: 0` expects a paused key.
+`applied?` false with exactly the values you asked for means the key is where
+you wanted it, so a back-off can take it as done.
 
 ```ruby
 rescue TooManyRequests
@@ -449,14 +452,19 @@ interval and how long until it lets another job start, and its running and ready
 jobs; `tuber.cons.list` lists the keys with settings.
 
 **Tuber 0.22.0 holds the settings in memory only**, so a restart clears them:
-limits go back to the jobs' `[key, n]`, and there's no interval. Set them when
-your app starts with `if_limit: nil, if_interval: nil`, "only if not set", which
-puts them back after a restart without undoing values changed by hand. Since
-that leaves values already set alone, change a key's settings with a plain `set`.
+limits go back to the jobs' `[key, n]`, and there's no interval. Register your
+app's values with `default` when it starts. The connection sends them now and on
+every reconnect, each time only for settings the key doesn't have, so they come
+back when tuber does, before the command that found it gone, and a value changed
+by hand stays:
 
 ```ruby
-tuber.cons.set("shopify", limit: 4, interval: 500, if_limit: nil, if_interval: nil)
+tuber.cons.default("shopify", limit: 4, interval: 500)
 ```
+
+Since a key that has settings keeps them, a changed `default` takes effect only
+once the key has none: change a key's settings with a plain `set`. On a Tuber
+that keeps settings across restarts, the re-sends change nothing.
 
 From Tuber 0.22.0 a job's `concurrency_limit`, in `reserve_stats` and `stats`,
 is its key's limit in force, not the `n` the job was put with. Tuber deprecates

@@ -14,9 +14,10 @@ class Tuber
   # moment the interval ends.
   #
   # Tuber 0.22.0 holds the settings in memory only: a restart, or a replica's
-  # promotion, clears them. Set them when the app starts with
-  # +if_limit: nil, if_interval: nil+, "only if not set", which puts them
-  # back after a restart without undoing values changed by hand.
+  # promotion, clears them. #default registers an app's values with the
+  # connection, which sends them "only if not set" now and on every
+  # reconnect, so they come back when tuber does, without undoing values
+  # changed by hand.
   #
   # @example Scrape a site that allows 2 requests a second, 4 at a time
   #   tuber.cons.set("shopify", limit: 4, interval: 500)
@@ -63,7 +64,9 @@ class Tuber
     #
     # A set on a connection that drops is sent again. If the first got
     # through, a set with checks then reports +applied?+ false, with the
-    # values the first one set.
+    # values the first one set. Whenever a set reports +applied?+ false with
+    # the values it asked for, the key is where it was meant to be, so a
+    # back-off can take it as done.
     #
     # @param [String] key The `con:` key, as given to put's +con:+
     # @param [Integer, nil] limit Most of the key's jobs reserved at once, 0
@@ -72,7 +75,8 @@ class Tuber
     #   between the starts of the key's jobs, in milliseconds, up to a day;
     #   nil or 0 clears it. A Duration is converted: +2.seconds+ is 2000.
     # @param [Integer, nil] if_limit Change nothing unless this is the limit
-    #   in force; nil for "only if the key has no limit set"
+    #   in force, 0 for a paused key; nil for "only if the key has no limit
+    #   set"
     # @param [Integer, ActiveSupport::Duration, nil] if_interval Change
     #   nothing unless this is the interval in force; nil or 0 for "only if
     #   the key has no interval"
@@ -88,7 +92,7 @@ class Tuber
     #   tuber.cons.set("shopify", limit: 0)                   # pause the key
     #   tuber.cons.set("shopify", limit: nil, interval: nil)  # clear both
     #
-    #   # At boot: only if nobody has set them, since a restart
+    #   # Only if the key has no settings
     #   tuber.cons.set("shopify", limit: 4, interval: 500, if_limit: nil, if_interval: nil)
     #
     #   # On a 429: back off, once however many workers see it
@@ -100,13 +104,64 @@ class Tuber
         raise ArgumentError, "con-set needs limit: or interval: (nil clears one)"
       end
 
-      fields = []
-      fields << "limit=#{Cons.limit(:limit, limit)}" unless limit.equal?(KEEP)
-      fields << "interval=#{Cons.interval(:interval, interval)}" unless interval.equal?(KEEP)
-      fields << "if-limit=#{Cons.limit(:if_limit, if_limit)}" unless if_limit.equal?(KEEP)
-      fields << "if-interval=#{Cons.interval(:if_interval, if_interval)}" unless if_interval.equal?(KEEP)
-      res = client.connection.transmit("con-set #{Tube.key(:con, key)} #{fields.join(' ')}")
-      SetResult.new(res[:body]['limit'], res[:body]['interval'], res[:status] == 'CON_SET')
+      _, command = command(key, limit, interval, if_limit, if_interval)
+      result(client.connection.transmit(command))
+    end
+
+    # Registers +key+'s settings with the connection, which sends them now
+    # and again on every new socket, each time changing only the settings
+    # the key doesn't have: a #set with +if_limit: nil+ for a limit and
+    # +if_interval: nil+ for an interval, all or nothing. A tuber that
+    # restarts drops every connection, so the reconnect puts back what the
+    # restart cleared, before the command that found the connection gone. A
+    # value changed by hand stays.
+    #
+    # Since a key that has settings keeps them, changing the values given
+    # here changes nothing until the key has none: change a key's settings
+    # with #set. A later default for the same key replaces this one on later
+    # reconnects.
+    #
+    # On a tuber that keeps settings across restarts, the re-sends find them
+    # set and change nothing.
+    #
+    # A server that refuses the con-set raises, and the default is
+    # forgotten. Refused on a reconnect, as by a server rolled back to one
+    # without con-set, it raises from the command that reconnected, once:
+    # the connection's other state is back by then, and the socket is kept.
+    #
+    # @param [String] key The `con:` key
+    # @param [Integer] limit Most of the key's jobs reserved at once, 0 to
+    #   start none
+    # @param [Integer, ActiveSupport::Duration] interval Least time between
+    #   the starts of the key's jobs, in milliseconds, from 1 to a day
+    # @return [Tuber::Cons::SetResult] As for #set: +applied?+ false when the
+    #   key had settings already
+    # @raise [ArgumentError] Neither +limit:+ nor +interval:+, a nil one or an
+    #   interval of 0 (a default can't clear a setting), or a value tuber
+    #   would refuse. Nothing is sent or registered.
+    # @raise [Tuber::UnknownCommandError] The server has no con-set
+    # @example At boot
+    #   tuber.cons.default("shopify", limit: 4, interval: 500)
+    #   tuber.cons.default("search-api", interval: 2.seconds)
+    # @api public
+    def default(key, limit: KEEP, interval: KEEP)
+      if limit.equal?(KEEP) && interval.equal?(KEEP)
+        raise ArgumentError, "a default needs limit: or interval:"
+      end
+      if limit.nil? || interval.nil? || (!interval.equal?(KEEP) && Cons.interval(:interval, interval) == '0')
+        raise ArgumentError, "a default can't clear a setting: give limit: and interval: values, or leave one out"
+      end
+
+      key, command = command(key, limit, interval,
+                             limit.equal?(KEEP) ? KEEP : nil, interval.equal?(KEEP) ? KEEP : nil)
+      connection = client.connection
+      connection.add_con_default(key, command)
+      begin
+        result(connection.transmit(command))
+      rescue Tuber::UnexpectedResponse
+        connection.remove_con_default(key, command)
+        raise
+      end
     end
 
     # A key's settings and jobs now.
@@ -151,6 +206,29 @@ class Tuber
       "#<Tuber::Cons>"
     end
     alias :inspect :to_s
+
+    private
+
+    # The con-set for a #set or #default, checked.
+    #
+    # @return [Array(String, String)] The key, and the command
+    # @raise [ArgumentError]
+    def command(key, limit, interval, if_limit, if_interval)
+      key = Tube.key(:con, key)
+      fields = []
+      fields << "limit=#{Cons.limit(:limit, limit)}" unless limit.equal?(KEEP)
+      fields << "interval=#{Cons.interval(:interval, interval)}" unless interval.equal?(KEEP)
+      fields << "if-limit=#{Cons.limit(:if_limit, if_limit)}" unless if_limit.equal?(KEEP)
+      fields << "if-interval=#{Cons.interval(:if_interval, if_interval)}" unless if_interval.equal?(KEEP)
+      [key, "con-set #{key} #{fields.join(' ')}"]
+    end
+
+    # @return [Tuber::Cons::SetResult] What a con-set's reply says
+    def result(res)
+      SetResult.new(res[:body]['limit'], res[:body]['interval'], res[:status] == 'CON_SET')
+    end
+
+    public
 
     # A #set limit: a whole number up to Tube::MAX_NUMBER, or nil for `-`.
     #

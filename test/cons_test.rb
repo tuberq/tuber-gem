@@ -21,6 +21,16 @@ describe Tuber::Cons do
     end
   end
 
+  # Records the commands +conn+ sends on a new socket to put its state back.
+  def record_replays(conn)
+    sent = []
+    conn.singleton_class.prepend(Module.new do
+      define_method(:_replay) { |command| sent << command; super(command) }
+      private :_replay
+    end)
+    sent
+  end
+
   # A Duration, as ActiveSupport makes one, without ActiveSupport.
   def duration_of(seconds)
     Object.new.tap { |d| d.define_singleton_method(:in_milliseconds) { seconds * 1000.0 } }
@@ -54,6 +64,26 @@ describe Tuber::Cons do
     it "takes a Duration in milliseconds" do
       expect_con_set("con-set #{@key} interval=2000 if-interval=500")
       @cons.set(@key, interval: duration_of(2), if_interval: duration_of(0.5))
+    end
+
+    it "sends a default with an if- check for each setting it gives" do
+      expect_con_set("con-set #{@key} limit=4 interval=500 if-limit=- if-interval=-")
+      @cons.default(@key, limit: 4, interval: 500)
+      expect_con_set("con-set #{@key} interval=2000 if-interval=-")
+      @cons.default(@key, interval: duration_of(2))
+      expect_con_set("con-set #{@key} limit=0 if-limit=-")
+      @cons.default(@key, limit: 0)
+    end
+
+    it "refuses, sending and registering nothing, a default that sets nothing" do
+      assert_sends_nothing(@client) do
+        assert_raises(ArgumentError) { @cons.default(@key) }
+        assert_raises(ArgumentError) { @cons.default(@key, limit: nil, interval: 500) }
+        assert_raises(ArgumentError) { @cons.default(@key, limit: 4, interval: nil) }
+        assert_raises(ArgumentError) { @cons.default(@key, interval: 0) }
+        assert_raises(ArgumentError) { @cons.default("bad key", limit: 1) }
+      end
+      assert_empty @client.connection.instance_variable_get(:@con_defaults)
     end
 
     it "refuses, sending nothing, a set with nothing to set" do
@@ -113,6 +143,14 @@ describe Tuber::Cons do
       assert_equal [4, 2000], [@cons.stats(@key).limit, @cons.stats(@key).interval]
     end
 
+    it "takes 0 as no interval, and as a paused key's limit" do
+      assert @cons.set(@key, limit: 0).applied?
+      assert @cons.set(@key, limit: 2, if_limit: 0).applied?, "if_limit: 0 expects a paused key"
+      assert @cons.set(@key, interval: 500, if_interval: 0).applied?, "if_interval: 0 expects no interval"
+      refute @cons.set(@key, interval: 900, if_interval: 0).applied?
+      assert_equal [2, 0, true], @cons.set(@key, interval: 0).to_a, "interval: 0 clears it"
+    end
+
     it "clears settings with nil, and a key with none isn't listed" do
       @cons.set(@key, limit: 4, interval: 500)
       assert_equal [4, 0], @cons.set(@key, interval: nil).to_a.first(2)
@@ -165,6 +203,64 @@ describe Tuber::Cons do
     end
   end
 
+  describe "for #default" do
+    before do
+      require_cons!
+      @other = Tuber.new(tuber_address)
+    end
+
+    after { @other.close if @other }
+
+    it "sets a key's settings only if it has none" do
+      assert_equal [4, 500, true], @cons.default(@key, limit: 4, interval: 500).to_a
+      @other.cons.set(@key, interval: 2000)
+
+      assert_equal [4, 2000, false], @cons.default(@key, limit: 8, interval: 500).to_a
+    end
+
+    it "puts them back on a reconnect, as after a tuber restart" do
+      @cons.default(@key, limit: 4, interval: 500)
+      @other.cons.set(@key, limit: nil, interval: nil)
+
+      @beanstalk.connection.reconnect!
+      stats = @other.cons.stats(@key)
+      assert_equal [4, true, 500], [stats.limit, stats.limit_set, stats.interval]
+    end
+
+    it "puts them back before the command that found the connection gone" do
+      @cons.default(@key, interval: 500)
+      @other.cons.set(@key, interval: nil)
+      @beanstalk.connection.connection.expects(:readline).raises(EOFError)
+
+      @beanstalk.tubes.used
+      assert_equal 500, @other.cons.stats(@key).interval
+    end
+
+    it "leaves a value changed by hand" do
+      @cons.default(@key, limit: 4, interval: 500)
+      @other.cons.set(@key, interval: 2000)
+
+      @beanstalk.connection.reconnect!
+      assert_equal [4, 2000], [@other.cons.stats(@key).limit, @other.cons.stats(@key).interval]
+    end
+
+    it "sends only the latest default for a key, after the tube state" do
+      @beanstalk.tubes.use(@tube_name)
+      @cons.default(@key, limit: 4)
+      @cons.default(@key, interval: 500)
+      sent = record_replays(@beanstalk.connection)
+
+      @beanstalk.connection.reconnect!
+      assert_equal ["use #{@tube_name}", "con-set #{@key} interval=500 if-interval=-"], sent
+    end
+
+    it "sends none on a connection that registered none" do
+      sent = record_replays(@beanstalk.connection)
+      @beanstalk.connection.reconnect!
+      assert_empty sent.grep(/\Acon-set/)
+    end
+  end
+
   describe "for #stats" do
     before { require_cons! }
 
@@ -201,6 +297,10 @@ describe Tuber::Cons do
       assert_raises(Tuber::UnknownCommandError) { @cons.set(@key, limit: 1) }
       assert_raises(Tuber::UnknownCommandError) { @cons.stats(@key) }
       assert_raises(Tuber::UnknownCommandError) { @cons.list }
+
+      assert_raises(Tuber::UnknownCommandError) { @cons.default(@key, limit: 1) }
+      assert_empty @beanstalk.connection.instance_variable_get(:@con_defaults), "a refused default is forgotten"
+      @beanstalk.connection.reconnect!
     end
   end
 end

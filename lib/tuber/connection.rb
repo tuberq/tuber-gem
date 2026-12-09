@@ -140,6 +140,7 @@ class Tuber
       @reserve_mode = nil
       @reserve_meta = true
       @reserve_meta_socket = nil
+      @con_defaults = {}
 
       _connect(tries: config.connect_retries.to_i + 1,
                retry_interval: config.connect_retry_interval)
@@ -519,6 +520,24 @@ class Tuber
       @tubes_watched.delete(tube_name)
     end
 
+    # Records a con: key's defaults, which every new socket sends from now on
+    # as +command+, a con-set with if- checks (see Tuber::Cons#default). A
+    # later default for the same key replaces the earlier one.
+    #
+    # @param [String] key The con: key
+    # @param [String] command The con-set to send
+    # @api private
+    def add_con_default(key, command)
+      @mutex.synchronize { @con_defaults[key] = command }
+    end
+
+    # Forgets +key+'s defaults, if they are still +command+.
+    #
+    # @api private
+    def remove_con_default(key, command)
+      @mutex.synchronize { @con_defaults.delete(key) if @con_defaults[key] == command }
+    end
+
     # Replaces the watched tube list, dropping weights for tubes that are no
     # longer watched.
     def tubes_watched=(tube_names)
@@ -638,6 +657,13 @@ class Tuber
     # never sent would send every later put to the default tube, and nobody
     # would hear of that.
     #
+    # Last come the con: keys' defaults (see Tuber::Cons#default), each a
+    # con-set that changes only settings the key doesn't have: a tuber that
+    # restarted lost them, and this puts them back. They go after the tube
+    # state, so a server that refuses them, such as one rolled back to a
+    # tuber without con-set, still gets all of it. An answer of CON_CHANGED
+    # means the key had them already, and is no error.
+    #
     # Callers hold the mutex from the connect until this returns, so no other
     # command goes out on the new socket before its tube state is back: a put
     # slipped in between would land in the default tube.
@@ -659,6 +685,8 @@ class Tuber
       end
 
       _replay("reserve-mode #{@reserve_mode}") if @reserve_mode && @reserve_mode.to_s != 'fifo'
+
+      @con_defaults.each_value { |command| _replay(command) }
     rescue EOFError, Errno::ECONNRESET, Errno::EPIPE, IOError, *TIMEOUT_ERRORS => ex
       _drop_socket
       _raise_not_connected!(ex)
