@@ -4,7 +4,7 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
-## Unreleased
+## 0.12.0 (December 9 2026)
 
 Values from the server now come back exactly as it sends them. A `process!`
 loop no longer buries every job in a tube with a hyphen in its name. A client
