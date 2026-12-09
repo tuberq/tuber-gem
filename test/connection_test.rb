@@ -1042,6 +1042,40 @@ describe Tuber::Connection do
       assert_equal accepted + 1, @proxy.accepted
     end
 
+    it "stays closed when #close runs while a command retries its reconnect" do
+      # A shutdown during an outage. The command waiting between connect
+      # attempts used to reconnect once the server was back, replay the tube
+      # state and send itself again, on a connection the app had closed.
+      @proxy.stop
+      $connects = []
+      worker = Thread.new do
+        Thread.current.report_on_exception = false
+        @client.connection.transmit('list-tube-used', retry_interval: 0.3)
+      end
+      Timeout.timeout(5) { Thread.pass until $connects.any? }
+      @client.close
+      @proxy.start
+
+      assert_raises(Tuber::NotConnected) { Timeout.timeout(5) { worker.value } }
+      assert_nil @client.connection.connection
+      assert_raises(Tuber::NotConnected) { @client.tubes.used }
+    end
+
+    it "stays closed when #close runs while a command is connecting" do
+      @client.connection.send(:_drop_socket) # lost: the next command reconnects first
+      $connects = []
+      $connect_stall = { @proxy.port => 0.3 }
+      worker = Thread.new do
+        Thread.current.report_on_exception = false
+        @client.connection.transmit('list-tube-used')
+      end
+      Timeout.timeout(5) { Thread.pass until $connects.any? }
+      @client.close
+
+      assert_raises(Tuber::NotConnected) { Timeout.timeout(5) { worker.value } }
+      assert_nil @client.connection.connection
+    end
+
     it "sends no other command on the new socket before its tube state is back" do
       # A put that went out between the connect and the replayed `use` would
       # land in the default tube.

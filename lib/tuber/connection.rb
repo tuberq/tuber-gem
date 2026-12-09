@@ -970,18 +970,33 @@ class Tuber
     # Connection.new does: a reconnect before a command must not let a raw
     # Errno out to a caller rescuing Tuber::NotConnected.
     #
+    # A connection closed with #close stays closed, even when that happens in
+    # another thread while this waits between attempts or connects: it stops
+    # trying, and drops a socket it got. A command that found its socket dead
+    # during a shutdown would otherwise reconnect and be sent again.
+    #
     # @param [Integer] tries The maximum number of connect attempts
     # @param [Numeric] retry_interval The time to wait between attempts
-    # @raise [Tuber::NotConnected] Every attempt failed, naming why
+    # @raise [Tuber::NotConnected] Every attempt failed, naming why, or the
+    #   connection was closed
     def _connect(tries: MAX_RETRIES, retry_interval: DEFAULT_RETRY_INTERVAL)
-      establish_connection
-    rescue *CONNECT_ERRORS => ex
-      tries -= 1
-      _raise_not_connected!(ex) if tries <= 0
-      sleep(retry_interval || DEFAULT_RETRY_INTERVAL)
-      retry
-    rescue StandardError => ex
-      _raise_not_connected!(ex)
+      loop do
+        _raise_not_connected! if @closed
+        begin
+          establish_connection
+          break
+        rescue *CONNECT_ERRORS => ex
+          tries -= 1
+          _raise_not_connected!(ex) if tries <= 0
+          sleep(retry_interval || DEFAULT_RETRY_INTERVAL)
+        rescue StandardError => ex
+          _raise_not_connected!(ex)
+        end
+      end
+      return unless @closed
+
+      _drop_socket
+      _raise_not_connected!
     end
 
     # The host provided by the TUBER_URL environment variable (or BEANSTALKD_URL,
