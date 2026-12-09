@@ -111,6 +111,7 @@ describe "Tuber::Tube#put_batch" do
 
     err = assert_raises(Tuber::OutOfStorageError) { @tube.put_batch([["one"], ["two"], ["three"]]) }
     assert_equal [{ status: "INSERTED", id: "1" }], err.inserted
+    assert_equal 0, err.in_doubt # refused: it didn't get in
   ensure
     @beanstalk.connection.unstub(:transmit) # for the teardown
   end
@@ -195,6 +196,7 @@ describe "Tuber::Tube#put_batch sending put-batch" do
     replies "INSERTED_BATCH 2", "INSERTED 41", "OUT_OF_STORAGE"
     err = assert_raises(Tuber::OutOfStorageError) { @tube.put_batch([["a"], ["b"], ["c"], ["d"]]) }
     assert_equal [{ status: "INSERTED", id: "41" }], err.inserted
+    assert_equal 0, err.in_doubt
     assert_equal 1, @writes.size
   end
 
@@ -295,12 +297,75 @@ describe "Tuber::Tube#put_batch sending put-batch" do
 
   it "drops the socket on a count it can't read past, and reconnects on the next command" do
     replies "INSERTED_BATCH 5"
-    assert_raises(Tuber::UnexpectedResponse) { @tube.put_batch([["a"], ["b"]]) }
+    err = assert_raises(Tuber::UnexpectedResponse) { @tube.put_batch([["a"], ["b"]]) }
+    assert_equal [[], 2], [err.inserted, err.in_doubt] # the reply didn't say
     assert_nil @conn.connection
 
     # It used to close the connection as #close does, for good.
     assert_equal "default", @client.tubes.used.name
     refute_same @socket, @conn.connection
+  end
+
+  describe "when the connection fails" do
+    # A bare socket error, with nothing to say that the chunks before the
+    # one in flight got in: resending everything duplicated them, and
+    # resending nothing lost the jobs never sent.
+    it "says which jobs got in, which are in doubt, and so which never went" do
+      @conn.stubs(:_read_batch_limits).returns(PUT_BATCH_LIMITS.merge(max_put_batch: 2))
+      @socket.stubs(:readline).returns("INSERTED_BATCH 2\r\n", "INSERTED 1\r\n", "INSERTED 2\r\n").then.raises(EOFError)
+
+      err = begin
+        @tube.put_batch([["a"], ["b"], ["c"], ["d"], ["e"]])
+        nil
+      rescue Tuber::PutBatchFailure => e
+        e
+      end
+
+      assert_kind_of EOFError, err # its class kept: a rescue of it still works
+      assert_equal %w[1 2], err.inserted.map { |r| r[:id] }
+      assert_equal 2, err.in_doubt # c and d went in the chunk whose reply was lost; e never went
+      assert_equal 2, @writes.size
+    end
+
+    it "says the same when the reconnect after the drop fails too" do
+      @conn.stubs(:sleep)
+      @socket.stubs(:readline).raises(EOFError)
+      TCPSocket.stubs(:new).raises(Errno::ECONNREFUSED.new)
+
+      err = assert_raises(Tuber::NotConnected) { @tube.put_batch([["a"], ["b"]]) }
+      assert_kind_of Tuber::PutBatchFailure, err
+      assert_equal [[], 2], [err.inserted, err.in_doubt]
+    end
+
+    it "has nothing in doubt when the reconnect before a chunk fails" do
+      @conn.send(:_drop_socket) # lost: the next command reconnects first
+      TCPSocket.stubs(:new).raises(Errno::ECONNREFUSED.new)
+
+      err = assert_raises(Tuber::NotConnected) { @tube.put_batch([["a"], ["b"]]) }
+      assert_kind_of Tuber::PutBatchFailure, err
+      assert_equal [[], 0], [err.inserted, err.in_doubt]
+      assert_empty @writes
+    end
+
+    it "has nothing in doubt when the `use` before any job fails" do
+      other = @client.tubes["gemtest.batch.other"]
+      @conn.send(:_drop_socket)
+      TCPSocket.stubs(:new).raises(Errno::ECONNREFUSED.new)
+
+      err = assert_raises(Tuber::NotConnected) { other.put_batch([["a"]]) }
+      assert_kind_of Tuber::PutBatchFailure, err
+      assert_equal [[], 0], [err.inserted, err.in_doubt]
+    end
+
+    it "has the one put in doubt where the server has no put-batch" do
+      @conn.stubs(:_read_batch_limits).returns(PUT_BATCH_LIMITS.merge(max_put_batch: nil))
+      @socket.stubs(:readline).returns("INSERTED 1\r\n").then.raises(Errno::ECONNRESET)
+
+      err = assert_raises(Errno::ECONNRESET) { @tube.put_batch([["a"], ["b"], ["c"]]) }
+      assert_kind_of Tuber::PutBatchFailure, err
+      assert_equal [[{ status: "INSERTED", id: "1" }], 1], [err.inserted, err.in_doubt]
+      assert_equal 2, @writes.size
+    end
   end
 end
 

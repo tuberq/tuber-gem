@@ -71,13 +71,17 @@ class Tuber
     #
     # Jobs are tried in order and the first refusal stops the call, so what
     # got in is always the first jobs. The refusal raises the error #put
-    # would, with #inserted holding the results of the jobs before it: the
-    # rest are +jobs.drop(error.inserted.size)+. A DRAINING server is waited
-    # on and the refused job resent, as for #put.
+    # would. A DRAINING server is waited on and the refused job resent, as
+    # for #put.
     #
-    # A dropped connection raises the socket error, as for #put, without
-    # resending: the last chunk sent may or may not have got in. Jobs with
-    # +idp:+ keys can be resent whole.
+    # A dropped connection raises the socket error, as for #put, or
+    # Tuber::NotConnected when the reconnect after it fails. Nothing is
+    # resent: the jobs sent last may or may not have got in.
+    #
+    # Whichever it is, the error is tagged Tuber::PutBatchFailure, keeping
+    # its class: #inserted holds the results of the jobs that got in, and
+    # #in_doubt says how many after them may have. The jobs after those were
+    # never sent. Rescue it to send those again, and only those.
     #
     # @param [Array<Array>] jobs [body, options] pairs, each as #put takes
     #   them; options may be left out. A Hash is not a pair: bodies can be
@@ -86,14 +90,22 @@ class Tuber
     #   #put returns: +state: "READY"+ (or the original's state) for an +idp:+
     #   duplicate. An empty list returns [] without sending anything.
     # @raise [Tuber::UnexpectedResponse] The error #put would raise, e.g.
-    #   OutOfStorageError, with #inserted set
+    #   OutOfStorageError. A Tuber::PutBatchFailure.
     # @raise [Tuber::JobTooBigError] A body is over the server's max-job-size.
     #   No job was sent, and #inserted is [].
+    # @raise [EOFError, SystemCallError, IOError, Tuber::NotConnected] The
+    #   connection failed. A Tuber::PutBatchFailure.
     # @raise [ArgumentError] A job isn't a [body, options] pair, or has an
     #   option #put would refuse. Nothing was sent.
     # @example
     #   @tube.put_batch([["body 1", { pri: 10 }], ["body 2", { idp: "report-42" }], ["body 3"]])
     #     # => [{status: "INSERTED", id: "41"}, {status: "INSERTED", id: "7", state: "READY"}, ...]
+    # @example Sending again only what never went
+    #   begin
+    #     @tube.put_batch(jobs)
+    #   rescue Tuber::PutBatchFailure => e
+    #     retry_later(jobs.drop(e.inserted.size + e.in_doubt))
+    #   end
     #
     # @api public
     def put_batch(jobs)
@@ -109,6 +121,10 @@ class Tuber
       return [] if prepared.empty?
 
       safe_use { client.connection.put_batch(prepared) }
+    rescue Tuber::UnexpectedResponse, Tuber::NotConnected, IOError, SystemCallError => ex
+      # Not tagged yet, it came from the `use` before any job was sent.
+      PutBatchFailure.tag(ex, [], 0) unless ex.is_a?(PutBatchFailure)
+      raise
     end
 
     # Keys for idp:, con:, grp: and aft: follow tuber's tube-name rules

@@ -33,9 +33,6 @@ class Tuber
     #       retry_later(jobs.drop(e.inserted.size)) if e.inserted
     attr_reader :inserted
 
-    # @api private Set by Tube#put_batch.
-    attr_writer :inserted
-
     # Initialize unexpected response error
     #
     # @param [Tuber::UnexpectedResponse] status Unexpected response object
@@ -70,6 +67,55 @@ class Tuber
       klass = Tuber.const_get(name, false) if name.match?(/\A[A-Z]\w*\z/) && Tuber.const_defined?(name, false)
       klass = UnexpectedResponse unless klass.is_a?(Class) && klass <= UnexpectedResponse
       klass.new(status, cmd)
+    end
+  end
+
+  # Tags every error Tube#put_batch raises that the server or the
+  # connection caused, whatever its class: a refusal (a
+  # Tuber::UnexpectedResponse), a dropped connection (EOFError,
+  # Errno::ECONNRESET, IO::TimeoutError, ...) or a reconnect that failed
+  # (Tuber::NotConnected). The error keeps its class, so a rescue that caught
+  # it before still does. Rescue this instead to learn which jobs got in.
+  #
+  # Jobs go in order, so they fall in three runs:
+  #
+  # - +jobs.first(e.inserted.size)+ got in. #inserted holds their results.
+  # - +jobs.drop(e.inserted.size).first(e.in_doubt)+ may have got in: the
+  #   connection failed after they were sent, before the reply said. Any
+  #   that did are the first of them.
+  # - +jobs.drop(e.inserted.size + e.in_doubt)+ were never sent, and can be
+  #   sent again as they are.
+  #
+  # #in_doubt is 0 unless the connection failed with jobs sent and their
+  # reply unread: then it is the jobs of the put-batch sent last, or 1 where
+  # the server has no put-batch. It can count a job that wasn't sent, but
+  # never leaves out one that was. Jobs with +idp:+ keys can be sent again
+  # from the first in doubt: the server takes each only once.
+  #
+  # @example
+  #   begin
+  #     tube.put_batch(jobs)
+  #   rescue Tuber::PutBatchFailure => e
+  #     unsent = jobs.drop(e.inserted.size + e.in_doubt)
+  #     maybe = jobs.drop(e.inserted.size).first(e.in_doubt)
+  #   end
+  module PutBatchFailure
+    # @!attribute inserted
+    #   @return [Array<Hash>] the results of the jobs that got in, each what
+    #     Tube#put returns, in order
+    # @!attribute in_doubt
+    #   @return [Integer] how many jobs after those may have got in
+    attr_reader :inserted, :in_doubt
+
+    # Tags +error+ with what the call it ended got done.
+    #
+    # @return [Exception] +error+
+    # @api private
+    def self.tag(error, inserted, in_doubt)
+      error.extend(self)
+      error.instance_variable_set(:@inserted, inserted)
+      error.instance_variable_set(:@in_doubt, in_doubt)
+      error
     end
   end
 

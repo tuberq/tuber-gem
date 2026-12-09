@@ -241,17 +241,23 @@ class Tuber
     # jobs are tried in order and the first refusal stops the call, so what
     # got in is always the first jobs.
     #
+    # Every error raised below is tagged Tuber::PutBatchFailure, with the
+    # results of the jobs that got in and how many after them are in doubt.
+    #
     # @param [Array<Array(String, String)>] jobs [args, body] pairs: args as a
     #   put takes them ("<pri> <delay> <ttr> <bytes> [tags]"), body serialised
     # @return [Array<Hash>] one result per job, each what #transmit returns for a put
     # @raise [Tuber::UnexpectedResponse] A job, or a whole chunk, was refused:
-    #   the error put would raise, its #inserted the results of the jobs before it
+    #   the error put would raise
     # @raise [Tuber::JobTooBigError] A body is over the server's max-job-size.
     #   No job was sent.
+    # @raise [EOFError, SystemCallError, IOError, Tuber::NotConnected] The
+    #   connection failed. Nothing was resent.
     # @api private Use Tube#put_batch
     #
     def put_batch(jobs)
       results = []
+      in_flight = 0 # jobs sent whose reply hasn't been read
       return results if jobs.empty?
 
       _refuse_oversized_jobs!(jobs, batch_limits[:max_job_size])
@@ -259,12 +265,21 @@ class Tuber
       while results.size < jobs.size
         limits = batch_limits
         unless limits[:max_put_batch]
-          jobs.drop(results.size).each { |args, body| results << transmit(_put_command(args, body)) }
+          jobs.drop(results.size).each do |args, body|
+            in_flight = 1
+            results << transmit(_put_command(args, body))
+            in_flight = 0
+          rescue UnexpectedResponse
+            in_flight = 0 # the server answered: it refused the job
+            raise
+          end
           break
         end
 
         chunk = jobs[results.size, _put_batch_chunk_size(jobs, results.size, limits)]
+        in_flight = chunk.size
         sent = _put_batch_chunk(chunk, limits)
+        in_flight = 0
         next unless sent # the socket changed after the limits were read: read them again
 
         cmd, accepted, refusal = sent
@@ -287,8 +302,10 @@ class Tuber
         sleep(DEFAULT_RETRY_INTERVAL)
       end
       results
-    rescue UnexpectedResponse => ex
-      ex.inserted = results
+    rescue UnexpectedResponse, NotConnected, IOError, SystemCallError => ex
+      # A refusal, a reply that couldn't be read, a dropped connection or a
+      # failed reconnect. Only a reply left unread leaves jobs in doubt.
+      PutBatchFailure.tag(ex, results, in_flight)
       raise
     end
 
