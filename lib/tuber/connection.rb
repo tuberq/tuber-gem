@@ -194,20 +194,16 @@ class Tuber
 
           raise UnexpectedResponse.from_status(status, cmd) unless status == "RESERVED_BATCH"
 
-          actual_count = actual_count_str.to_i
-          jobs = []
-          actual_count.times do
-            line = connection.readline.chomp
-            _, job_id, bytes_str = line.split(/\s/)
-            bytes = bytes_str.to_i
-            body = connection.read(bytes)
-            crlf = connection.read(2)
-            raise ExpectedCrlfError.new("EXPECTED_CRLF", cmd) unless crlf == "\r\n"
-
-            body = config.job_parser.call(body)
-            jobs << { status: "RESERVED", id: job_id, body: body }
+          # Every job is read off the socket before any is parsed: a parser
+          # that raises partway would leave the rest of the reply unread, to
+          # be read as the replies to later commands.
+          frames = Array.new(actual_count_str.to_i) do
+            _, job_id, bytes_str = connection.readline.chomp.split(/\s/)
+            [job_id, _read_body(bytes_str.to_i, cmd)]
           end
-          jobs
+          frames.map do |job_id, body|
+            { status: "RESERVED", id: job_id, body: config.job_parser.call(body) }
+          end
         end
       end
     end
@@ -340,10 +336,7 @@ class Tuber
           status, bytes = connection.readline.chomp.split(/\s/, 2)
           raise UnexpectedResponse.from_status(status, command) unless status == 'OK'
 
-          body = connection.read(bytes.to_i)
-          crlf = connection.read(2)
-          raise ExpectedCrlfError.new('EXPECTED_CRLF', command) unless crlf == "\r\n"
-          body.force_encoding(Encoding::UTF_8)
+          _read_body(bytes.to_i, command).force_encoding(Encoding::UTF_8)
         end
       end
     end
@@ -542,15 +535,14 @@ class Tuber
         return { status: status, id: body_values[1] }
       end
       if ['OK','FOUND', 'RESERVED'].include?(status)
-        bytes_size = body_values[-1].to_i
-        raw_body = connection.read(bytes_size)
+        # Read to the end of the reply before parsing it, so a parser that
+        # raises leaves nothing of it on the socket.
+        raw_body = _read_body(body_values[-1].to_i, cmd)
         body = if status == 'OK'
           ReplyBody.parse(cmd, raw_body.force_encoding(Encoding::UTF_8))
         else
           config.job_parser.call(raw_body)
         end
-        crlf = connection.read(2) # \r\n
-        raise ExpectedCrlfError.new('EXPECTED_CRLF', cmd) if crlf != "\r\n"
       end
       id = body_values[1]
       response = { :status => status }
@@ -622,6 +614,18 @@ class Tuber
       frame << body.b << "\r\n" if body
       _write(frame)
       connection.readline.chomp
+    end
+
+    # Reads a reply's body of +bytes+ and the CRLF after it. Callers hold the
+    # mutex.
+    #
+    # @return [String] The body, unparsed and binary
+    # @raise [Tuber::ExpectedCrlfError] The body wasn't followed by a CRLF
+    def _read_body(bytes, cmd)
+      body = connection.read(bytes)
+      raise ExpectedCrlfError.new('EXPECTED_CRLF', cmd) unless connection.read(2) == "\r\n"
+
+      body
     end
 
     # Reads the server's stats and keeps the BATCH_LIMIT_FIELDS. Callers hold

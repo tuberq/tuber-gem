@@ -1137,4 +1137,47 @@ describe Tuber::Connection do
       assert_equal 'OutOfStorageError', err.class.name.split('::').last
     end
   end # OUT_OF_STORAGE
+
+  describe 'for a job_parser that raises' do
+    # A parser that raised partway through a reply left the rest of it on the
+    # socket: the CRLF after the body, and for reserve-batch every job after
+    # it. Each later command then read the one before's leftovers as its
+    # reply, and `list-tube-used` came back as {status: nil}.
+    before do
+      @client = Tuber.new(tuber_address)
+      @tube = @client.tubes["gemtest.parser.#{rand(1 << 30)}"]
+      @ids = []
+    end
+
+    after do
+      Tuber.configure.job_parser = lambda { |b| b }
+      @ids.each { |id| @client.connection.transmit("delete #{id}") rescue nil }
+      @client.close
+    end
+
+    def strict_json!
+      Tuber.configure.job_parser = lambda { |b| JSON.parse(b) }
+    end
+
+    it "leaves nothing of a peeked job on the socket" do
+      @ids << @tube.put("not json")[:id]
+      strict_json!
+
+      assert_raises(JSON::ParserError) { @tube.peek(:ready) }
+
+      assert_equal({ status: 'USING', id: @tube.name }, @client.connection.transmit('list-tube-used'))
+    end
+
+    it "reads every job of a reserve-batch off the socket" do
+      require_tuber!
+      @ids.concat(['"first"', 'not json', '"third"'].map { |body| @tube.put(body)[:id] })
+      @client.tubes.watch!(@tube.name)
+      strict_json!
+
+      assert_raises(JSON::ParserError) { @client.tubes.reserve_batch(3) }
+
+      assert_equal({ status: 'USING', id: @tube.name }, @client.connection.transmit('list-tube-used'))
+      assert_equal 3, @client.jobs.touch_all # all three reserved, none left unread
+    end
+  end # job_parser that raises
 end # Tuber::Connection
