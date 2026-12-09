@@ -133,8 +133,16 @@ is left half-open. TCP keepalive (on by default) probes an idle connection after
 seconds with the defaults) and the connection heals as above: the `reserve` is
 re-sent on a fresh socket, and the caller never sees the error.
 
-When a command does surface `Tuber::NotConnected`, heal the client you have
-rather than building a new one:
+If the server is still down when those attempts run out, the command raises
+`Tuber::NotConnected`, naming why the last connect failed. The connection isn't
+given up on: each later command first makes one connect attempt, so commands
+fail fast while the server is down, and the first one after it is back
+reconnects, replays the tube state and goes ahead. A loop that rescues
+`Tuber::NotConnected` and carries on picks up by itself once the server returns.
+A connection you closed with `close` stays closed until you call `reconnect!`.
+
+To wait for the server in one place, with a bigger budget than one attempt,
+heal the client you have rather than building a new one:
 
 ```ruby
 begin

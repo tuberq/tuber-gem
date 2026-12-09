@@ -125,6 +125,7 @@ class Tuber
     def initialize(address)
       @address = address || _host_from_env || Tuber.configuration.tuber_url
       @mutex = Mutex.new
+      @closed = false
       @tube_used = 'default'
       @tubes_watched = ['default']
       @tube_weights = {}
@@ -396,22 +397,16 @@ class Tuber
       end
     end
 
-    # Close connection with beanstalkd server.
+    # Close connection with beanstalkd server. Commands sent after it raise
+    # Tuber::NotConnected until #reconnect! is called; a connection lost any
+    # other way reconnects by itself on the next command.
     #
     # @example
     #  @conn.close
     #
     def close
-      if @connection
-        begin
-          @connection.close
-        rescue StandardError
-          # A socket whose peer has already vanished can fail to close
-          # cleanly. It is gone either way, and #reconnect! must not raise
-          # on the way to replacing it.
-        end
-        @connection = nil
-      end
+      @closed = true
+      _drop_socket
     end
 
     # Re-establishes this connection and replays its tube state onto the new
@@ -441,9 +436,12 @@ class Tuber
     #   end
     #
     def reconnect!(tries: nil, retry_interval: nil)
-      _reconnect(tries: tries || _connect_tries,
-                 retry_interval: retry_interval || config.connect_retry_interval)
-      _initialize_tubes
+      @mutex.synchronize do
+        @closed = false
+        _reconnect(tries: tries || _connect_tries,
+                   retry_interval: retry_interval || config.connect_retry_interval)
+        _initialize_tubes
+      end
       self
     end
 
@@ -574,21 +572,45 @@ class Tuber
     # Replays this connection's tube state onto a freshly established socket.
     # Weights and reserve mode are per-connection server state that a new socket
     # resets, so a reconnect that only re-watched the tube names would silently
-    # drop a weighted consumer back to FIFO. Order matters: watch, then drop
-    # default, then set the mode.
+    # drop a weighted consumer back to FIFO. Order matters: the used tube
+    # first, then watch, then drop default, then set the mode.
+    #
+    # The used tube goes first because an error reply stops the replay and
+    # keeps the socket (dropping it would make every command reconnect and
+    # fail the same way). A watch refused partway, such as a weighted watch on
+    # a server without weights, raises, so the caller hears of it. A `use`
+    # never sent would send every later put to the default tube, and nobody
+    # would hear of that.
+    #
+    # Callers hold the mutex from the connect until this returns, so no other
+    # command goes out on the new socket before its tube state is back: a put
+    # slipped in between would land in the default tube.
+    #
+    # @raise [Tuber::NotConnected] The socket failed partway. It is dropped,
+    #   so the next command reconnects and replays it all again.
+    # @raise [Tuber::UnexpectedResponse] The server refused a command. The
+    #   socket is kept, with the state replayed before it.
     def _initialize_tubes
+      _replay("use #{tube_used}") if @tube_used != 'default'
+
       if @tubes_watched != ['default'] || @tube_weights.any?
         tubes_watched.each do |t|
           weight = @tube_weights[t]
-          transmit(weight ? "watch #{t} #{weight}" : "watch #{t}", init: false)
+          _replay(weight ? "watch #{t} #{weight}" : "watch #{t}")
         end
 
-        transmit("ignore default", init: false) unless @tubes_watched.include?('default')
+        _replay("ignore default") unless @tubes_watched.include?('default')
       end
 
-      transmit("use #{tube_used}", init: false) if @tube_used != 'default'
+      _replay("reserve-mode #{@reserve_mode}") if @reserve_mode && @reserve_mode.to_s != 'fifo'
+    rescue EOFError, Errno::ECONNRESET, Errno::EPIPE, IOError, *TIMEOUT_ERRORS => ex
+      _drop_socket
+      _raise_not_connected!(ex)
+    end
 
-      transmit("reserve-mode #{@reserve_mode}", init: false) if @reserve_mode && @reserve_mode.to_s != 'fifo'
+    # One command of #_initialize_tubes. Callers hold the mutex.
+    def _replay(command)
+      parse_response(command, _round_trip(command))
     end
 
     # Writes one command, and a body framed as for put when given, and reads
@@ -768,14 +790,23 @@ class Tuber
     # means the server is up but not answering, and the caller hears so
     # rather than waiting on a loop that never ends.
     #
+    # A connection that was lost and couldn't be healed at the time (the
+    # server was still down when the reconnect gave up) is healed before the
+    # command: one connect attempt, so commands fail fast while the server is
+    # down and the first one after it is back picks up where the connection
+    # left off. A connection closed with #close is left closed.
+    #
+    # Callers must not hold the mutex: healing takes it.
+    #
     def _with_retry(retry_interval: DEFAULT_RETRY_INTERVAL, init: true, tries: MAX_RETRIES, retransmit: true, &block)
       timed_out = false
       begin
+        _heal_lost_connection(init: init)
+        socket = @connection
         yield
       rescue EOFError, Errno::ECONNRESET, Errno::EPIPE,
         Errno::ECONNREFUSED, *TIMEOUT_ERRORS => ex
-        _reconnect(tries: _connect_tries, retry_interval: retry_interval)
-        _initialize_tubes if init
+        _replace_socket(socket, init: init, retry_interval: retry_interval)
         raise ex unless retransmit
         if TIMEOUT_ERRORS.any? { |klass| ex.is_a?(klass) }
           raise ex if timed_out
@@ -785,7 +816,7 @@ class Tuber
       rescue Tuber::DrainingError
         tries -= 1
         if tries.zero?
-          close
+          _drop_socket # not #close: the next command reconnects
           raise
         end
         sleep(retry_interval)
@@ -858,14 +889,69 @@ class Tuber
       [MAX_RETRIES, config.connect_retries.to_i + 1].max
     end
 
+    # Reconnects a connection that was lost and not closed with #close, as
+    # when the server was still down at the last reconnect: one connect
+    # attempt, then the tube state replayed onto it.
+    #
+    # It holds the mutex throughout, so it is one heal however many threads
+    # find the connection lost: the others wait for it, then go on with its
+    # socket, and no command goes out on that socket before its tube state.
+    #
+    # @param [Boolean] init Whether to replay the tube state
+    # @raise [Tuber::NotConnected] The server still refused, naming why
+    def _heal_lost_connection(init:)
+      return if @connection || @closed
+
+      @mutex.synchronize do
+        return if @connection || @closed
+
+        _reconnect(tries: 1)
+        _initialize_tubes if init
+      end
+    end
+
+    # Replaces a socket a command found dead, and replays the tube state onto
+    # the new one, holding the mutex throughout as #_heal_lost_connection
+    # does. Two threads whose commands failed on the same socket make one new
+    # socket between them: the second finds it already replaced and uses it.
+    #
+    # @param [TCPSocket, nil] socket The socket the command was sent on
+    # @param [Boolean] init Whether to replay the tube state
+    # @param [Numeric] retry_interval The time to wait between connect attempts
+    # @raise [Tuber::NotConnected] Every connect attempt failed
+    def _replace_socket(socket, init:, retry_interval:)
+      @mutex.synchronize do
+        return unless @connection.nil? || @connection.equal?(socket)
+
+        _reconnect(tries: _connect_tries, retry_interval: retry_interval)
+        _initialize_tubes if init
+      end
+    end
+
     # Drops the current socket and connects again.
     #
     # @param [Integer] tries The maximum number of attempts to reconnect
     # @param [Numeric] retry_interval The time to wait before the next attempt
     # @raise [Tuber::NotConnected] Every attempt failed
     def _reconnect(tries: MAX_RETRIES, retry_interval: DEFAULT_RETRY_INTERVAL)
-      close
+      _drop_socket
       _connect(tries: tries, retry_interval: retry_interval)
+    end
+
+    # Closes the socket, if there is one. Unlike #close, the connection
+    # isn't marked closed, so the next command reconnects.
+    def _drop_socket
+      socket = @connection
+      @connection = nil
+      return unless socket
+
+      begin
+        socket.close
+      rescue StandardError
+        # A socket whose peer has already vanished can fail to close
+        # cleanly. It is gone either way, and #reconnect! must not raise
+        # on the way to replacing it.
+      end
     end
 
     # Connects, retrying while the server is refusing or unreachable.

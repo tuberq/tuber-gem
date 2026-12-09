@@ -4,6 +4,65 @@
 
 require File.expand_path('../test_helper', __FILE__)
 
+# Logs the port of every TCPSocket.new while $connects is an Array, and stalls
+# a connect to a port in $connect_stall (port => seconds) to widen a race.
+TCPSocket.singleton_class.prepend(Module.new do
+  def new(*args, **kw, &block)
+    if $connects
+      $connects << args[1]
+      stall = $connect_stall && $connect_stall[args[1]]
+      sleep(stall) if stall
+    end
+    kw.empty? ? super(*args, &block) : super(*args, **kw, &block)
+  end
+end)
+
+# Stands between a client and the real server, so a test can take the server
+# away and bring it back on the same port: #stop closes the listener and every
+# connection through it, so connects are refused, as when the server is down;
+# #start listens again.
+class OutageProxy
+  attr_reader :port, :accepted
+
+  def initialize(upstream_host, upstream_port)
+    @upstream = [upstream_host, upstream_port]
+    @port = nil
+    @accepted = 0
+    start
+  end
+
+  def start
+    @listener = TCPServer.new('127.0.0.1', @port || 0)
+    @port = @listener.addr[1]
+    @sockets = []
+    @acceptor = Thread.new do
+      loop do
+        client = @listener.accept
+        upstream = TCPSocket.new(*@upstream)
+        @accepted += 1
+        @sockets.push(client, upstream)
+        [[client, upstream], [upstream, client]].each do |from, to|
+          Thread.new do
+            IO.copy_stream(from, to)
+          rescue IOError, SystemCallError
+            nil
+          ensure
+            to.close rescue nil
+          end
+        end
+      end
+    rescue IOError, SystemCallError
+      nil # the listener was closed
+    end
+  end
+
+  def stop
+    @listener.close
+    @acceptor.join
+    @sockets.each { |socket| socket.close rescue nil }
+  end
+end
+
 describe Tuber::Connection do
 
   describe 'for #new' do
@@ -410,6 +469,20 @@ describe Tuber::Connection do
       assert_raises(Tuber::DrainingError) { @bc.transmit "delete 56\r\n" }
     end
 
+    it "reconnects on the next command after giving up on a draining server" do
+      # Giving up closes the socket. It used to close it as #close does,
+      # leaving every later command to raise NotConnected.
+      bc = Tuber::Connection.new(tuber_address)
+      TCPSocket.any_instance.stubs(:readline).
+        raises(Tuber::UnexpectedResponse.from_status("DRAINING", "delete 56"))
+      assert_raises(Tuber::DrainingError) { bc.transmit "delete 56", retry_interval: 0.01 }
+      TCPSocket.any_instance.unstub(:readline)
+
+      assert_equal 'USING', bc.transmit("use foo")[:status]
+    ensure
+      bc.close if bc
+    end
+
     it "should fail after exceeding reconnect max retries" do
       # next connection attempts should fail
       TCPSocket.stubs(:new).times(3).raises(Errno::ECONNREFUSED.new)
@@ -812,7 +885,164 @@ describe Tuber::Connection do
       assert_nil @bc.connection
       assert_raises(Tuber::NotConnected) { @bc.transmit 'stats' }
     end
+
+    it "should stay closed: a command after it doesn't reconnect" do
+      @bc.close
+      $connects = []
+
+      assert_raises(Tuber::NotConnected) { @bc.transmit 'stats' }
+
+      assert_empty $connects
+      assert_nil @bc.connection
+    ensure
+      $connects = nil
+    end
   end # close
+
+  describe 'for a server that stays down past the reconnect' do
+    # The outage that left a client dead: the server goes, the command that
+    # notices retries its connect and gives up while the server is still
+    # down, and every command after that raised NotConnected, without a
+    # cause, until the process restarted, even with the server back.
+    before do
+      @proxy = OutageProxy.new(tuber_address, 11300)
+      @client = Tuber.new("127.0.0.1:#{@proxy.port}")
+      @client.tubes.use('outage-used')
+      @client.tubes.watch('outage-a')
+      @client.tubes.watch('outage-b')
+      @client.tubes.ignore('default')
+    end
+
+    after do
+      $connects = nil
+      $connect_stall = nil
+      @client.close rescue nil
+      @proxy.stop rescue nil
+    end
+
+    # Stops the server and sends a command, which retries its reconnect and
+    # gives up, leaving the connection lost.
+    def lose_connection
+      @proxy.stop
+      err = assert_raises(Tuber::NotConnected) do
+        @client.connection.transmit('list-tube-used', retry_interval: 0.01)
+      end
+      assert_match(/ECONNREFUSED/, err.message)
+      assert_nil @client.connection.connection
+    end
+
+    it "reconnects on the first command after the server is back, with its tubes" do
+      lose_connection
+      @proxy.start
+
+      assert_equal 'outage-used', @client.tubes.used.name
+      assert_equal %w[outage-a outage-b], @client.tubes.watched.map(&:name).sort
+      id = @client.connection.transmit("put 0 0 60 6\r\noutage")[:id]
+      assert_equal 'outage-used', @client.jobs.find(id).stats.tube
+    ensure
+      @client.jobs.find(id)&.delete if id
+    end
+
+    it "tries one connect per command while the server is still down, and says why it failed" do
+      lose_connection
+      $connects = []
+
+      2.times do
+        err = assert_raises(Tuber::NotConnected) { @client.tubes.used }
+        assert_match(/ECONNREFUSED/, err.message)
+        assert_kind_of Errno::ECONNREFUSED, err.cause
+      end
+
+      assert_equal [@proxy.port, @proxy.port], $connects
+    end
+
+    it "makes one connection however many threads find it lost" do
+      lose_connection
+      @proxy.start
+      accepted = @proxy.accepted
+      # A slow connect, so threads that check for a lost connection while
+      # another is making one would each make their own.
+      $connects = []
+      $connect_stall = { @proxy.port => 0.2 }
+
+      threads = Array.new(5) { Thread.new { @client.connection.transmit('list-tube-used')[:id] } }
+
+      # Without the heal lock a thread can wait forever for a reply that went
+      # to a socket another thread replaced.
+      assert_equal ['outage-used'] * 5, threads.map { |t| t.join(5) ? t.value : :hung }
+      assert_equal 1, $connects.count(@proxy.port)
+      assert_equal accepted + 1, @proxy.accepted
+    end
+
+    it "sends no other command on the new socket before its tube state is back" do
+      # A put that went out between the connect and the replayed `use` would
+      # land in the default tube.
+      lose_connection
+      @proxy.start
+      @client.connection.singleton_class.prepend(Module.new do
+        private def _replay(command)
+          sleep 0.3 if command.start_with?('watch')
+          super
+        end
+      end)
+
+      healer = Thread.new { @client.connection.transmit('list-tube-used') }
+      sleep 0.1 until @client.connection.connection || !healer.alive?
+      id = @client.connection.transmit("put 0 0 60 6\r\noutage")[:id]
+
+      assert_equal 'outage-used', healer.value[:id]
+      assert_equal 'outage-used', @client.jobs.find(id).stats.tube
+    ensure
+      @client.jobs.find(id)&.delete if id
+    end
+
+    it "drops a socket whose replay failed partway, and replays it all on the next command" do
+      # A socket with half its tube state would send a put to the wrong tube.
+      lose_connection
+      @proxy.start
+      $replay_fail = true
+      @client.connection.singleton_class.prepend(Module.new do
+        private def _replay(command)
+          if $replay_fail && command == 'watch outage-b'
+            $replay_fail = false
+            raise Errno::EPIPE
+          end
+          super
+        end
+      end)
+
+      err = assert_raises(Tuber::NotConnected) { @client.tubes.used }
+      assert_match(/EPIPE/, err.message)
+      assert_nil @client.connection.connection
+
+      assert_equal 'outage-used', @client.tubes.used.name
+      assert_equal %w[outage-a outage-b], @client.tubes.watched.map(&:name).sort
+    ensure
+      $replay_fail = false
+    end
+
+    it "replays the used tube first, so a refused watch doesn't send puts to default" do
+      # An error reply stops the replay and keeps the socket. A weighted
+      # watch refused by a server without weights used to stop it before the
+      # `use`, and every later put went to the default tube without a word.
+      lose_connection
+      @proxy.start
+      @client.connection.singleton_class.prepend(Module.new do
+        private def _round_trip(command, body = nil)
+          return "BAD_FORMAT" if command == 'watch outage-b'
+          super
+        end
+      end)
+
+      assert_raises(Tuber::BadFormatError) { @client.tubes.used }
+      refute_nil @client.connection.connection
+
+      id = @client.tubes.find('outage-used').put('outage')[:id]
+      assert_equal 'outage-used', @client.jobs.find(id).stats.tube
+    ensure
+      @client.jobs.find(id)&.delete if id
+    end
+  end # server that stays down past the reconnect
   describe 'for drain and undrain commands' do
     it "should return DRAINING status for drain command" do
       @bc = Tuber::Connection.new('localhost')

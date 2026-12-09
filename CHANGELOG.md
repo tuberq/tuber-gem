@@ -7,12 +7,18 @@ beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for refer
 ## Unreleased
 
 Values from the server now come back exactly as it sends them. A `process!`
-loop no longer buries every job in a tube with a hyphen in its name.
+loop no longer buries every job in a tube with a hyphen in its name. A client
+whose server was down for longer than its reconnect lasted picks up again when
+the server is back, instead of failing every command until the process
+restarts.
 
 * Fix `process!` burying every job in a tube whose name has a `-`. `Job#tube` comes from `stats-job`, which came back with the `-` turned into `_`, so no handler matched and the job was buried.
 * Fix the values of `stats`, `stats-job`, `stats-tube` and `stats-group`. Every `OK` body went through a workaround inherited from beaneater for Psych 4's `YAML.load`, which turns every `:`, `-` and `~` in every value into `_`, quoted values included, and then let YAML guess each bare value's type. An `idp:` key `book-4` came back as `"book_4"`, a tube `maintenance-x` as `"maintenance_x"`, a key `2026-12-09` as the Integer `20261209`, a key `12345` as an Integer, and `yes`, `no`, `on` and `off` as booleans. The gem now reads bodies line by line: a quoted value is a String, whole numbers are Integers, decimals are Floats, `true` and `false` are booleans, an empty value or `""` is nil, and anything else is the String as sent. Keys and names are always Strings, whatever they look like: `idempotency-key`, `group`, `after-group`, `concurrency-key`, `tube` and `state` in `stats-job`, `id`, `name`, `hostname`, `os`, `platform` and `version` in `stats`, and `name` in `stats-tube` and `stats-group`. That holds against servers that send them bare (tuber up to 0.17, beanstalkd's `id`) and servers that quote them (tuberq/tuber#9). A job put again with the keys read from its `stats-job` now deduplicates against the original.
 * Behaviour change: code that matched the underscored values, such as `job.stats.tube == "maintenance_x"`, has to match the real ones. `list-tubes` and `list-tubes-watched` give every name as a String: the raw `transmit('list-tubes')[:body]` gave the Integer `123` for a tube named `123`, `true` for `yes`, nil for `null` and `31` for `0x1F`, and `tubes.all` and `tubes.watched` turned those into `"123"`, `"true"`, `""` and `"31"`. `tubes.watched` also dropped the weight of a tube named like a number, so a reconnect replayed it unweighted.
 * `schedules.stats` reads the `\"` and `\\` escapes in a quoted value, as `stats` does.
+* Fix a client staying dead after an outage that outlasted its reconnect. Once the reconnect gave up with the server still down, the connection was left closed, and every later command raised `Tuber::NotConnected` ("Connection to beanstalk 'host:port' is closed!", with no cause) until the process restarted, even with the server back. Now each later command first makes one connect attempt: while the server is down it fails fast, naming why the connect failed, and the first command after the server is back reconnects, replays the tube state and goes ahead. The same goes for a connection given up on after the server kept answering `DRAINING`. A connection closed with `close` still raises until `reconnect!`.
+* Reconnecting holds the connection's lock until the tube state is replayed, so other threads' commands wait for it. One could go out on the new socket before the replayed `use`, and a put sent then went into the `default` tube. Threads that find the same connection dead make one new connection between them, rather than one each.
+* Reconnecting replays the used tube first. A watch the server refused, such as a weighted watch on a server without weights, stopped the replay before the `use`. That error was raised once, and after it every put went to the `default` tube without one.
 
 ## 0.11.0 (December 8 2026)
 
