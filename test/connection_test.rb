@@ -843,6 +843,56 @@ describe Tuber::Connection do
     ensure
       $eof_pending = false
     end
+
+    # Drops the next read on bc's socket and refuses two connects, then
+    # sends +command+ and returns how long each wait between connects was.
+    def connect_waits(bc, command, **options)
+      real_socket = TCPSocket.new(tuber_address, 11300)
+      waits = []
+      bc.stubs(:sleep).with { |secs| waits << secs }
+      bc.connection.stubs(:readline).raises(EOFError.new)
+      TCPSocket.stubs(:new).
+        raises(Errno::ECONNREFUSED.new).then.
+        raises(Errno::ECONNREFUSED.new).then.
+        returns(real_socket)
+
+      assert_equal 'OK', bc.transmit(command, **options)[:status]
+      assert_same real_socket, bc.connection
+      waits
+    end
+
+    it "should wait connect_retry_interval between an established connection's reconnects" do
+      # It used to wait DEFAULT_RETRY_INTERVAL whatever the config said, so a
+      # client already connected rode out a shorter outage than a cold start.
+      bc = Tuber::Connection.new(tuber_address)
+      Tuber.configure { |config| config.connect_retry_interval = 0.25 }
+
+      assert_equal [0.25, 0.25], connect_waits(bc, 'stats')
+    ensure
+      bc.close if bc
+    end
+
+    it "should let a command's retry_interval override connect_retry_interval" do
+      bc = Tuber::Connection.new(tuber_address)
+      Tuber.configure { |config| config.connect_retry_interval = 0.25 }
+
+      assert_equal [0.01, 0.01], connect_waits(bc, 'stats', retry_interval: 0.01)
+    ensure
+      bc.close if bc
+    end
+
+    it "should keep waiting DEFAULT_RETRY_INTERVAL between DRAINING retries" do
+      # A draining server is up and answering: not a connect attempt.
+      bc = Tuber::Connection.new(tuber_address)
+      Tuber.configure { |config| config.connect_retry_interval = 0.25 }
+      bc.expects(:sleep).with(Tuber::Connection::DEFAULT_RETRY_INTERVAL).twice
+      bc.connection.stubs(:readline).
+        raises(Tuber::UnexpectedResponse.from_status("DRAINING", "delete 56"))
+
+      assert_raises(Tuber::DrainingError) { bc.transmit "delete 56" }
+    ensure
+      bc.close if bc
+    end
   end # connect retries
 
   describe 'for NotConnected messages' do

@@ -119,8 +119,8 @@ Tuber.configure do |config|
 end
 ```
 
-`connect_retries` covers both a cold start (`Tuber.new` while the server is
-down) and reconnects on a client you already hold. It defaults to `0` — a
+Both settings cover a cold start (`Tuber.new` while the server is down) and
+reconnects on a client you already hold. `connect_retries` defaults to `0` — a
 single attempt — which is the historical behaviour.
 
 A consumer blocked in `reserve` is waiting on the server, so it only notices

@@ -47,8 +47,10 @@ class Tuber
     # where a held connection would have healed.
     #
     # Defaults to that single attempt, so nothing changes until you raise it.
-    # Raising it covers the initial connect and lifts the reconnect budget of
-    # connections already established along with it.
+    # Both settings cover the initial connect, #reconnect!, and the reconnect
+    # of a connection already established: raising connect_retries lifts its
+    # budget along with the others', and connect_retry_interval spaces its
+    # attempts.
     attr_accessor :connect_retries          # extra connect attempts, 0 = one shot
     attr_accessor :connect_retry_interval   # seconds between connect attempts
 

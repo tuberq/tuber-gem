@@ -780,7 +780,11 @@ class Tuber
     # Wrapper method for capturing certain failures and retry the payload block
     #
     # @param [Proc] block The command to execute.
-    # @param [Integer] retry_interval The time to wait before the next retry
+    # @param [Numeric, nil] retry_interval Seconds to wait between the connect
+    #   attempts of a reconnect, and between the retries of a command the
+    #   server answered DRAINING. nil for the defaults: connect attempts wait
+    #   config.connect_retry_interval, as a cold start and #reconnect! do, and
+    #   DRAINING retries wait DEFAULT_RETRY_INTERVAL.
     # @param [Boolean] retransmit Whether the command is safe to re-send after
     #   a reconnect. When false the connection is still healed (reconnect +
     #   tube re-init) but the original connection error is re-raised.
@@ -800,7 +804,7 @@ class Tuber
     #
     # Callers must not hold the mutex: healing takes it.
     #
-    def _with_retry(retry_interval: DEFAULT_RETRY_INTERVAL, init: true, tries: MAX_RETRIES, retransmit: true, &block)
+    def _with_retry(retry_interval: nil, init: true, tries: MAX_RETRIES, retransmit: true, &block)
       timed_out = false
       begin
         _heal_lost_connection(init: init)
@@ -808,7 +812,7 @@ class Tuber
         yield
       rescue EOFError, Errno::ECONNRESET, Errno::EPIPE,
         Errno::ECONNREFUSED, *TIMEOUT_ERRORS => ex
-        _replace_socket(socket, init: init, retry_interval: retry_interval)
+        _replace_socket(socket, init: init, retry_interval: retry_interval || config.connect_retry_interval)
         raise ex unless retransmit
         if TIMEOUT_ERRORS.any? { |klass| ex.is_a?(klass) }
           raise ex if timed_out
@@ -821,7 +825,7 @@ class Tuber
           _drop_socket # not #close: the next command reconnects
           raise
         end
-        sleep(retry_interval)
+        sleep(retry_interval || DEFAULT_RETRY_INTERVAL)
         retry
       end
     end
