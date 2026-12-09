@@ -70,9 +70,10 @@ class Tuber
       end
     end
 
-    # A value that is text: the quotes taken off a quoted one, and its \" and
-    # \\ turned back, the only escapes tuber sends. Empty, quoted or not, is
-    # nil.
+    # A value that is text: the quotes taken off a quoted one, and any \" and
+    # \\ in it turned back. tuber doesn't send those escapes (tuberq/tuber#9
+    # sends a ? for a character that would need one), but reading them back
+    # costs nothing. Empty, quoted or not, is nil.
     #
     # @param [String] value The value as sent, without surrounding spaces
     # @return [String, nil]

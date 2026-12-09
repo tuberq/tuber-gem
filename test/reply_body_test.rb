@@ -127,7 +127,8 @@ describe Tuber::ReplyBody do
     end
 
     it "reads a quoted name as tuberq/tuber#9 sends it" do
-      assert_equal 'eu "1" \\ 2', parse("stats", "---\nname: \"eu \\\"1\\\" \\\\ 2\"\n")['name']
+      # A ? for each character that would need an escape: #9 sends none.
+      assert_equal 'eu ?1? ? 2', parse("stats", "---\nname: \"eu ?1? ? 2\"\n")['name']
     end
 
     it "reads beanstalkd's stats" do
