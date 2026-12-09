@@ -19,9 +19,21 @@ class MiniTest::Unit::TestCase
 
   # Address of the server the integration-style tests talk to. Override with
   # TUBER_TEST_ADDRESS when localhost:11300 isn't the server you mean
-  # (e.g. TUBER_TEST_ADDRESS=127.0.0.1 when another queue holds the IPv6 port).
+  # (e.g. TUBER_TEST_ADDRESS=127.0.0.1 when another queue holds the IPv6 port,
+  # or 127.0.0.1:11399 for a server built from a branch). The tests of the
+  # address defaults still expect a server on localhost:11300.
   def tuber_address
     ENV.fetch('TUBER_TEST_ADDRESS', 'localhost')
+  end
+
+  # tuber_address's host, for a test that opens its own socket.
+  def tuber_host
+    tuber_address.split(':').first
+  end
+
+  # tuber_address's port, 11300 when it names none.
+  def tuber_port
+    Integer(tuber_address.split(':')[1] || Tuber::Connection::DEFAULT_PORT)
   end
 
   # True when the server under test is Tuber rather than stock beanstalkd.

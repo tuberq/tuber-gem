@@ -509,7 +509,7 @@ describe Tuber::Connection do
     end
 
     it "tubes_watched are restored after reconnect" do
-      client = Tuber.new('127.0.0.1:11300')
+      client = Tuber.new(tuber_address)
       client.tubes.watch! "another"
 
       $called = false
@@ -734,7 +734,7 @@ describe Tuber::Connection do
       # The outage shape: the socket is gone and the server will not accept
       # for another second or two. A single connect attempt loses that race.
       @bc.close
-      real_socket = TCPSocket.new(tuber_address, 11300)
+      real_socket = TCPSocket.new(tuber_host, tuber_port)
       TCPSocket.stubs(:new).
         raises(Errno::ECONNREFUSED.new).then.
         raises(Errno::ECONNREFUSED.new).then.
@@ -749,7 +749,7 @@ describe Tuber::Connection do
       # A remote host mid-restart answers EHOSTUNREACH or ETIMEDOUT as readily
       # as ECONNREFUSED; those must not escape as a raw Errno either.
       @bc.close
-      real_socket = TCPSocket.new(tuber_address, 11300)
+      real_socket = TCPSocket.new(tuber_host, tuber_port)
       TCPSocket.stubs(:new).
         raises(Errno::EHOSTUNREACH.new).then.
         returns(real_socket)
@@ -813,7 +813,7 @@ describe Tuber::Connection do
     end
 
     it "should retry the initial connect when connect_retries is configured" do
-      real_socket = TCPSocket.new(tuber_address, 11300)
+      real_socket = TCPSocket.new(tuber_host, tuber_port)
       Tuber.configure do |config|
         config.connect_retries        = 3
         config.connect_retry_interval = 0.01
@@ -846,7 +846,7 @@ describe Tuber::Connection do
       # raising connect_retries has to cover the connection you already hold,
       # not only a cold start.
       bc = Tuber::Connection.new(tuber_address)
-      real_socket = TCPSocket.new(tuber_address, 11300)
+      real_socket = TCPSocket.new(tuber_host, tuber_port)
 
       Tuber.configure do |config|
         config.connect_retries        = 5
@@ -882,7 +882,7 @@ describe Tuber::Connection do
     # Drops the next read on bc's socket and refuses two connects, then
     # sends +command+ and returns how long each wait between connects was.
     def connect_waits(bc, command, **options)
-      real_socket = TCPSocket.new(tuber_address, 11300)
+      real_socket = TCPSocket.new(tuber_host, tuber_port)
       waits = []
       bc.stubs(:sleep).with { |secs| waits << secs }
       bc.connection.stubs(:readline).raises(EOFError.new)
@@ -990,7 +990,7 @@ describe Tuber::Connection do
     # down, and every command after that raised NotConnected, without a
     # cause, until the process restarted, even with the server back.
     before do
-      @proxy = OutageProxy.new(tuber_address, 11300)
+      @proxy = OutageProxy.new(tuber_host, tuber_port)
       @client = Tuber.new("127.0.0.1:#{@proxy.port}")
       @client.tubes.use('outage-used')
       @client.tubes.watch('outage-a')
