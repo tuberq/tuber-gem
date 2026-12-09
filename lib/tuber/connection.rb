@@ -281,7 +281,7 @@ class Tuber
         # from the refused job, as #_with_retry does for a put.
         draining_tries -= 1
         if draining_tries.zero?
-          close
+          _drop_socket # not #close: the next command reconnects
           raise DrainingError.new(status, cmd)
         end
         sleep(DEFAULT_RETRY_INTERVAL)
@@ -745,7 +745,9 @@ class Tuber
 
           count = Integer(count.to_s, exception: false)
           unless count && count.between?(1, chunk.size)
-            close # the lines that follow can't be told apart from later replies
+            # The lines that follow can't be told apart from later replies, so
+            # this socket is done with. Not #close: the next command reconnects.
+            _drop_socket
             raise UnexpectedResponse.new(status, cmd, "put-batch of #{chunk.size} jobs was answered #{header.inspect}")
           end
 

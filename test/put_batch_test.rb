@@ -248,7 +248,18 @@ describe "Tuber::Tube#put_batch sending put-batch" do
     err = assert_raises(Tuber::DrainingError) { @tube.put_batch([["a"]]) }
     assert_equal [], err.inserted
     assert_equal 3, @writes.size
-    assert_nil @conn.connection # closed, as after a put that stays draining
+    assert_nil @conn.connection # dropped, as after a put that stays draining
+  end
+
+  it "reconnects on the next command after giving up on a draining server" do
+    # Giving up used to close the connection as #close does, so every later
+    # command raised NotConnected until reconnect!.
+    @conn.stubs(:sleep)
+    replies "INSERTED_BATCH 1", "DRAINING", "INSERTED_BATCH 1", "DRAINING", "INSERTED_BATCH 1", "DRAINING"
+    assert_raises(Tuber::DrainingError) { @tube.put_batch([["a"]]) }
+
+    assert_equal "default", @client.tubes.used.name
+    refute_same @socket, @conn.connection
   end
 
   it "splits a call by max-put-batch" do
@@ -274,10 +285,14 @@ describe "Tuber::Tube#put_batch sending put-batch" do
                   put_batch_write(job_line("abc"))], @writes
   end
 
-  it "closes the connection on a count it can't read past" do
+  it "drops the socket on a count it can't read past, and reconnects on the next command" do
     replies "INSERTED_BATCH 5"
     assert_raises(Tuber::UnexpectedResponse) { @tube.put_batch([["a"], ["b"]]) }
     assert_nil @conn.connection
+
+    # It used to close the connection as #close does, for good.
+    assert_equal "default", @client.tubes.used.name
+    refute_same @socket, @conn.connection
   end
 end
 
