@@ -265,6 +265,8 @@ end
 - If the connection drops, the socket error is raised (or `Tuber::NotConnected`,
   if the reconnect after it fails) and nothing is resent, as for `put`: the
   jobs sent last may or may not have got in.
+- Each job is a pair even without options (`["body"]`): a Hash can't stand for a
+  job, because bodies can be Hashes too.
 
 Every error `put_batch` raises that the server or the connection caused is
 tagged `Tuber::PutBatchFailure`, keeping its class. Its `inserted` holds the
@@ -289,8 +291,6 @@ A wrapper that sends the jobs over more than one call can say what got in
 across them with `Tuber::PutBatchFailure.tag(error, inserted, in_doubt)`, which
 replaces what the error says and returns it. Tests can use it to make the
 error a failed `put_batch` would raise.
-- Each job is a pair even without options (`["body"]`): a Hash can't stand for a
-  job, because bodies can be Hashes too.
 
 #### Reserving and processing jobs
 
@@ -311,11 +311,13 @@ job.bury     # set aside for inspection
 
 From Tuber 0.20.0, a reserved job comes with its stats, `job.reserve_stats`:
 the connection asks for them with `reserve-meta on` before its first reserve.
-While you hold the job, `tube`, `ttr`, `pri` and `delay` come from them, and so
-do the pri and delay `release` and `bury` default to, so none of those asks the
-server with `stats-job`. They're as of the reserve: `job.stats` still asks, for
-the job's stats now. From beanstalkd or an older Tuber, `reserve_stats` is nil
-and each of those asks `stats-job`, as before.
+`tube` and `ttr` come from them, and while you hold the job so do the pri and
+delay `release` and `bury` default to, so none of those asks the server with
+`stats-job`. They're as of the reserve: `job.stats`, `job.pri` and `job.delay`
+still ask, for the job as it is now. From beanstalkd or an older Tuber,
+`reserve_stats` is nil and each of those asks `stats-job`, as before. To go
+without them, send `reserve-meta off` yourself: the connection keeps that
+across reconnects.
 
 #### Peeking and kicking
 
@@ -346,7 +348,7 @@ end
 
 The loop reserves a job, calls the matching handler, then: deletes on success, releases on `retry_on` errors, and buries on other exceptions. A handler that releases, buries or deletes its own job keeps that choice: the loop leaves the job alone. Raise `AbortProcessingError` to stop the loop.
 
-From Tuber 0.20.0 a job costs the loop two round trips: the reserve, and the delete, release or bury. The tube that picks the handler, and the release count and pri a retry needs, come with the job. From beanstalkd or an older Tuber, each of those costs a `stats-job` as well.
+From Tuber 0.20.0 a job the loop deletes, releases for a retry or buries costs two round trips: the reserve, and the delete, release or bury. The tube that picks the handler, and the release count and pri a retry needs, come with the job. A job whose retries are used up costs a `stats-job` more, to check that it's still there before it's buried. From beanstalkd or an older Tuber, the tube, the release count and each pri cost a `stats-job` as well.
 
 ### Job Dependencies (Tuber only)
 

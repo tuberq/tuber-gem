@@ -20,10 +20,11 @@ class Tuber
     # 0.20.0 and later sends them once the connection has asked, which it
     # does before its first reserve. Use #stats for the job's stats now.
     #
-    # While this object holds the job, they are what #tube, #ttr, #pri and
-    # #delay return, and #release and #bury take their defaults from them, so
-    # none of those asks the server: only the holder can change a job's pri
-    # or delay.
+    # #tube and #ttr return them, since a job keeps both for life, and while
+    # this object holds the job #release and #bury take their defaults from
+    # them, since only the holder can change a job's pri or delay. None of
+    # those then asks the server. A field the server left out is asked for
+    # with stats-job, as before.
     #
     # @return [Tuber::StatStruct, nil] nil for a job that wasn't reserved, or
     #   was reserved from beanstalkd or a tuber without reserve-meta
@@ -64,7 +65,7 @@ class Tuber
     #
     # @api public
     def bury(options={})
-      pri = options.fetch(:pri) { held_stats.pri }
+      pri = options.fetch(:pri) { held_stats(:pri).pri }
       with_reserved("bury #{id} #{pri}") do
         @reserved = false
         @settled = true
@@ -86,7 +87,7 @@ class Tuber
       # The defaults cost a stats-job round trip: one, and only when needed,
       # and none when the job came with its stats.
       unless options.key?(:pri) && options.key?(:delay)
-        current = held_stats
+        current = held_stats(:pri, :delay)
         options = { :pri => current.pri, :delay => current.delay }.merge(options)
       end
       with_reserved("release #{id} #{options[:pri]} #{options[:delay]}") do
@@ -210,8 +211,7 @@ class Tuber
       @ttr ||= self.stats.ttr
     end
 
-    # Returns the pri of this job: from #reserve_stats while this object
-    # holds the job, otherwise from a stats-job round trip.
+    # Returns the pri of this job
     #
     # @return [Integer] The pri of this job
     # @example
@@ -219,11 +219,10 @@ class Tuber
     #     # => 1
     #
     def pri
-      held_stats.pri
+      self.stats.pri
     end
 
-    # Returns the delay of this job: from #reserve_stats while this object
-    # holds the job, otherwise from a stats-job round trip.
+    # Returns the delay of this job
     #
     # @return [Integer] The delay of this job
     # @example
@@ -231,7 +230,7 @@ class Tuber
     #     # => 5
     #
     def delay
-      held_stats.delay
+      self.stats.delay
     end
 
     # Returns string representation of job
@@ -275,13 +274,21 @@ class Tuber
       transmit(cmd, &block)
     end
 
-    # The job's stats for its pri and delay: those it was reserved with while
-    # this object holds it, since only the holder can change them, and
-    # otherwise a stats-job round trip.
+    # The job's stats for a release or bury of it: those it was reserved
+    # with while this object holds it, since only the holder can change its
+    # pri or delay, when they have every one of +names+. Otherwise a
+    # stats-job round trip.
     #
+    # A holder whose ttr ran out may get values another worker has since
+    # changed, but its release or bury fails anyway: the job isn't its own.
+    #
+    # @param [Array<Symbol>] names The stats the command needs
     # @return [Tuber::StatStruct]
-    def held_stats
-      (@reserved && @reserve_stats) || stats
+    def held_stats(*names)
+      held = @reserved && @reserve_stats
+      return held if held && names.all? { |name| !held[name].nil? }
+
+      stats
     end
 
   end # Job

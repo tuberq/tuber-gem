@@ -155,7 +155,8 @@ class Tuber
             # server sent them: only the holder can release it, or change its
             # pri.
             unless @current_job.settled?
-              stats = @current_job.reserve_stats || @current_job.stats
+              stats = @current_job.reserve_stats
+              stats = @current_job.stats unless stats && stats.releases && stats.pri
               if stats.releases < processor[:max_retries]
                 @current_job.release(:pri => stats.pri, :delay => release_delay)
               end
@@ -164,9 +165,11 @@ class Tuber
         rescue AbortProcessingError
           break
         rescue Tuber::JobNotReserved, Tuber::NotFoundError, Tuber::TimedOutError
-          retry
+          # The while checks stop? before the next reserve; a retry wouldn't.
+          retry unless stop?
         rescue StandardError # handles unspecified errors
-          @current_job.bury if @current_job
+          # Burying a job the handler settled would raise, out of the loop.
+          @current_job.bury if @current_job && !@current_job.settled?
         ensure # bury if still reserved; a job settled above needs no asking
           if @current_job && !@current_job.settled? && @current_job.exists? && @current_job.reserved?
             @current_job.bury

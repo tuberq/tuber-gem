@@ -278,6 +278,27 @@ describe Tuber::Jobs do
     end
   end # process! round trips with the job's stats
 
+  describe "for process! with some of a job's stats" do
+    it "should ask stats-job for a release count the server left out" do
+      # tuber sends them all; a field missing would have been read as nil.
+      cleanup_tubes!(['tube_trips'])
+      trips = @beanstalk.tubes.find('tube_trips')
+      ids = []
+      @jobs.register('tube_trips', :retry_on => [Timeout::Error]) do |job|
+        ids << job.id
+        @jobs.stop!
+        raise Timeout::Error
+      end
+      Tuber::ReplyBody.stubs(:reserve_fields).returns('tube' => 'tube_trips', 'pri' => 100)
+      trips.put "trips some stats", :pri => 100
+      sent = record_commands
+      @jobs.process!(:release_delay => 0)
+      id = ids.first
+      assert_equal ['reserve', "stats-job #{id}", "release #{id} 100 0"], commands_from_reserve(sent)
+      assert_equal 1, trips.stats.current_jobs_ready
+    end
+  end # process! with some of a job's stats
+
   # A handler may settle its own job: release it for a retry, bury it, or
   # delete it. process! must leave the job as the handler left it.
   describe "for process! with a handler that settles its job" do
@@ -319,6 +340,46 @@ describe Tuber::Jobs do
         worker.close
       end
       refute_nil @settle.peek(:delayed), "the job was released again, without its delay"
+    end
+
+    it "should keep a job the handler released before raising another error" do
+      # Burying it raised JobNotReserved from inside the loop's rescue, out
+      # of process!.
+      worker = Tuber.new(tuber_address)
+      jobs = Tuber::Jobs.new(worker)
+      jobs.register('tube_settle') do |job|
+        job.release(:delay => 30)
+        jobs.stop!
+        raise RuntimeError
+      end
+      @settle.put "settle release then fail"
+      begin
+        Timeout.timeout(5) { jobs.process! }
+      ensure
+        worker.close
+      end
+      refute_nil @settle.peek(:delayed), "the job wasn't left delayed"
+    end
+
+    it "should stop after a delete that found its job gone, not reserve again" do
+      # The retry after NotFoundError skipped the check of stop?, so the loop
+      # blocked in another reserve. The handler deletes the job behind its
+      # back, as when its ttr runs out and another worker deletes it.
+      # A thread, not Timeout: a loop that swallowed the Timeout::Error would
+      # then wait behind its own reserve, and hang the suite.
+      worker = Tuber.new(tuber_address)
+      jobs = Tuber::Jobs.new(worker)
+      jobs.register('tube_settle') do |job|
+        worker.connection.transmit("delete #{job.id}")
+        jobs.stop!
+      end
+      @settle.put "settle deleted behind its back"
+      loop_thread = Thread.new { jobs.process! }
+      stopped = loop_thread.join(5)
+      loop_thread.kill unless stopped
+      worker.close
+      assert stopped, "process! reserved again after stop!"
+      assert_equal 0, @settle.stats.current_jobs_ready
     end
 
     it "should keep a job the handler buried" do

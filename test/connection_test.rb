@@ -1223,9 +1223,17 @@ describe Tuber::Connection do
       @beanstalk.close if @beanstalk # nil when the server hasn't reserve-meta
     end
 
-    # How often the server has been sent reserve-meta, by any connection.
-    def asked
-      @bc.transmit('stats')[:body]['cmd-reserve-meta']
+    # Records each reserve-meta the connection sends by itself, from now on.
+    def record_probes
+      probes = []
+      @bc.singleton_class.prepend(Module.new do
+        define_method(:_round_trip) do |command, body = nil|
+          probes << command if command.start_with?('reserve-meta')
+          super(command, body)
+        end
+        private :_round_trip
+      end)
+      probes
     end
 
     it "puts the job's stats on a reserved job, and reads its body whole" do
@@ -1262,30 +1270,52 @@ describe Tuber::Connection do
 
     it "asks once per socket, before its first reserve" do
       3.times { |i| @tube.put("job #{i}") }
-      before = asked
+      probes = record_probes
 
       2.times { @bc.transmit('reserve-with-timeout 0') }
-      assert_equal before + 1, asked
+      assert_equal ['reserve-meta on'], probes
 
       @bc.reconnect! # the server releases the jobs the old socket held
       refute_nil @bc.transmit('reserve-with-timeout 0')[:reserve_stats]
-      assert_equal before + 2, asked
+      assert_equal ['reserve-meta on'] * 2, probes
     end
 
     it "never asks on a connection that only puts" do
-      before = asked
+      probes = record_probes
       @tube.put('only put')
-      assert_equal before, asked
+      assert_equal [], probes
     end
 
-    it "leaves them off on a socket where the caller turned them off" do
+    it "leaves them off, across a reconnect, once the caller turned them off" do
       @bc.transmit('reserve-meta off')
-      @tube.put('plain')
+      probes = record_probes
+      2.times { |i| @tube.put("plain #{i}") }
 
       res = @bc.transmit('reserve-with-timeout 0')
-
-      assert_equal 'plain', res[:body]
+      assert_equal 'plain 0', res[:body]
       assert_nil res[:reserve_stats]
+
+      @bc.reconnect!
+      assert_nil @bc.transmit('reserve-with-timeout 0')[:reserve_stats]
+      assert_equal [], probes
+    end
+
+    it "asks again once the caller turned them back on" do
+      @bc.transmit('reserve-meta off')
+      @bc.transmit('reserve-meta on')
+      probes = record_probes
+      @tube.put('again')
+
+      @bc.reconnect!
+      refute_nil @bc.transmit('reserve-with-timeout 0')[:reserve_stats]
+      assert_equal ['reserve-meta on'], probes
+    end
+
+    it "doesn't take a reserve-meta the server refused as the caller's choice" do
+      assert_raises(Tuber::BadFormatError) { @bc.transmit('reserve-meta yes') }
+      @tube.put('still asked')
+
+      refute_nil @bc.transmit('reserve-with-timeout 0')[:reserve_stats]
     end
   end # reserve-meta
 

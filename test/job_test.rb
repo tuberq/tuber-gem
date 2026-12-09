@@ -236,10 +236,16 @@ describe Tuber::Job do
       assert_equal 0, @job.reserve_stats.releases
     end
 
-    it "should not ask the server for its tube, ttr, pri or delay" do
+    it "should not ask the server for its tube or ttr" do
       sent = record_commands
-      assert_equal ['tube', 30, 5, 0], [@job.tube, @job.ttr, @job.pri, @job.delay]
+      assert_equal ['tube', 30], [@job.tube, @job.ttr]
       assert_equal [], sent
+    end
+
+    it "should ask the server for its pri and delay, which another holder may have changed" do
+      sent = record_commands
+      assert_equal [5, 0], [@job.pri, @job.delay]
+      assert_equal ["stats-job #{@job.id}"] * 2, sent
     end
 
     it "should release with the pri and delay it was reserved with, without asking" do
@@ -254,11 +260,30 @@ describe Tuber::Job do
       assert_equal ["bury #{@job.id} 5"], sent
     end
 
-    it "should ask the server for its pri once it has released the job" do
-      @job.release(:pri => 7, :delay => 0)
-      assert_equal 7, @job.pri
-    end
   end # job reserved with its stats
+
+  # A server that left a field out: tuber sends them all, but the gem asks
+  # stats-job for one it didn't get, rather than send a command without it.
+  describe "for a job reserved with some of its stats" do
+    before do
+      @tube.clear
+      @tube.put 'some stats', :pri => 5
+      Tuber::ReplyBody.stubs(:reserve_fields).returns('tube' => 'tube', 'pri' => 5)
+      @job = @tube.reserve
+    end
+
+    it "should release with the delay from stats-job" do
+      sent = record_commands
+      @job.release
+      assert_equal ["stats-job #{@job.id}", "release #{@job.id} 5 0"], sent
+    end
+
+    it "should bury with the pri it was reserved with" do
+      sent = record_commands
+      @job.bury
+      assert_equal ["bury #{@job.id} 5"], sent
+    end
+  end # job reserved with some of its stats
 
   describe "for #reserve_stats" do
     it "should be nil for a peeked job" do

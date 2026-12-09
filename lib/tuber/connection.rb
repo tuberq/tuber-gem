@@ -134,6 +134,7 @@ class Tuber
       @tubes_watched = ['default']
       @tube_weights = {}
       @reserve_mode = nil
+      @reserve_meta = true
       @reserve_meta_socket = nil
 
       _connect(tries: config.connect_retries.to_i + 1,
@@ -170,10 +171,9 @@ class Tuber
           _ask_for_reserve_meta if RESERVE_COMMANDS.include?(verb)
           _write(command + "\r\n", read_timeout: _read_timeout_for(command))
           res = connection.readline
-          # A caller that sends reserve-meta itself decides it for this
-          # socket: it isn't asked for again before the next reserve.
-          @reserve_meta_socket = connection if verb == 'reserve-meta'
-          parse_response(command, res)
+          response = parse_response(command, res)
+          _remember_reserve_meta(response) if verb == 'reserve-meta'
+          response
         end
       end
     end
@@ -693,11 +693,25 @@ class Tuber
     # `RESERVE_META on` means jobs come without their stats, and Job asks
     # stats-job for them, as it always did: an older tuber answers
     # UNKNOWN_COMMAND, and beanstalkd BAD_FORMAT, reading the line as a
-    # `reserve` with something after it. Callers hold the mutex.
+    # `reserve` with something after it. Nothing is sent once the caller has
+    # sent `reserve-meta off` itself (see #_remember_reserve_meta). Callers
+    # hold the mutex.
     def _ask_for_reserve_meta
-      return if @reserve_meta_socket.equal?(connection)
+      return if !@reserve_meta || @reserve_meta_socket.equal?(connection)
 
       _round_trip('reserve-meta on')
+      @reserve_meta_socket = connection
+    end
+
+    # Keeps the choice of a reserve-meta the caller sent and the server took,
+    # for this socket and every later one, as reserve_mode is kept: after
+    # `reserve-meta off` no socket asks for the stats, and after `on` each
+    # one does again. One the server refused changes nothing. Callers hold
+    # the mutex.
+    def _remember_reserve_meta(response)
+      return unless response[:status] == 'RESERVE_META'
+
+      @reserve_meta = response[:id] == 'on'
       @reserve_meta_socket = connection
     end
 
