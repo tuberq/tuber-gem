@@ -43,7 +43,7 @@ class Tuber
     # @option options [String, Array] idp idempotency key, or [key, ttl] pair
     # @option options [String, Array] con concurrency key, or [key, limit] pair
     # @option options [String] rate rate key: how often its jobs start is set
-    #   with Tuber::Rates#set (Tuber after 0.23.0: an older one refuses the put)
+    #   with Tuber::Rates#set (Tuber 0.24.0+: an older one refuses the put)
     # @option options [String] grp group key for this job
     # @option options [String] aft after-group key (run after group completes)
     # @return [Hash{String => String, Number}] beanstalkd command response

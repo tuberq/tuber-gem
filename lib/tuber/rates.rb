@@ -3,7 +3,7 @@
 class Tuber
   # The intervals a Tuber server holds for `rate:` keys (beanstalkd has none):
   # the least time between starts of a key's jobs, across every tube and
-  # worker. For a Tuber after 0.23.0.
+  # worker. For Tuber 0.24.0+.
   #
   # A job says only which rate limit it's under, with put's +rate:+. The
   # server holds what that is, set here, and can be told otherwise at any

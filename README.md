@@ -475,7 +475,7 @@ expects no limit set, and 0 a paused key.
 `tuber.cons.stats("shopify")` shows the key's limit and whether it's set, and its
 running and ready jobs; `tuber.cons.list` lists the keys with a limit set.
 
-To limit how often a key's jobs start, see [Rate Keys](#rate-keys-tuber-after-0230).
+To limit how often a key's jobs start, see [Rate Keys](#rate-keys-tuber-0240).
 
 **Tuber 0.22.0 and 0.23.0 hold limits in memory only**, so a restart puts them
 back to the jobs' `[key, n]`. Later ones keep them, if they have a WAL (`-b`).
@@ -496,7 +496,7 @@ From Tuber 0.22.0 a job's `concurrency_limit`, in `reserve_stats` and `stats`,
 is its key's limit in force, not the `n` the job was put with. Tuber deprecates
 `[key, n]` in favour of the key's limit, and drops it at 1.0.
 
-### Rate Keys (Tuber after 0.23.0)
+### Rate Keys (Tuber 0.24.0+)
 
 A rate key limits how often its jobs start, across every tube and worker. The
 job names the key, and the interval, the least time in milliseconds between

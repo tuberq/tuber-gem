@@ -200,7 +200,7 @@ class Tuber
       #   the tube — buried included, so a buried job stops the entry until
       #   it is kicked or deleted.
       # @param [String, Array] con Concurrency key, or [key, limit], as for a put
-      # @param [String] rate Rate key, as for a put (Tuber after 0.23.0)
+      # @param [String] rate Rate key, as for a put (Tuber 0.24.0+)
       # @param [String] grp Group key, as for a put
       # @param [String] aft After-group key, as for a put
       # @param [Symbol, Integer, false] catchup What a tick missed while

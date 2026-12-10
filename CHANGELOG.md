@@ -4,6 +4,17 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## 0.17.0 (December 10 2026)
+
+For Tuber 0.24.0: `rate:` keys, which limit how often jobs start, and Unix
+sockets. **`tuber.cons` no longer sets intervals**, so an app that sets one has to
+move it to `rate:`, and needs Tuber 0.24.0 first.
+
+* **Breaking:** `tuber.cons` sets only limits. `cons.set` and `cons.default` raise `ArgumentError` for an `interval:` or `if_interval:`, `Tuber::Cons::MAX_INTERVAL` is gone (it's `Tuber::Rates::MAX_INTERVAL`), and `Tuber::Cons::SetResult` has no `interval`. Tuber 0.24.0 deprecates a `con:` key's interval and doesn't keep it over a restart. Older Tubers have no `rate:`, so an app that sets intervals on one stays on gem 0.16.1. An interval that an older gem set stays in force until Tuber restarts or it's cleared: the README's "Moving from `con:` intervals" has the steps.
+* `rate: "key"` on a `put`, a `put_batch` job or a schedule puts the job under a `rate:` key, and `tuber.rates.set("key", interval: 500)` has at most one of the key's jobs start every 500 ms, across every tube and worker. A job can have a `con:` key as well, and it needn't be the same one: one job at a time for each order, say, and all of them within one rate limit. Until now a put ignored `rate:` without a word. An older Tuber refuses it with `Tuber::BadFormatError`.
+* `tuber.rates` also has `default`, which puts an interval back on every reconnect as `cons.default` does a limit, for a Tuber without a WAL; `stats(key)`; and `list`. `set` takes `nil` to clear the interval, an `ActiveSupport::Duration`, and `if_interval:` to change it only if it's still the one given. An interval of 0 raises `ArgumentError`, as it could be meant as a pause.
+* `Tuber.new('unix:/run/tuber.sock')`, or such a `TUBER_URL`, connects to a server on a Unix socket: Tuber 0.24.0's `-l unix:<path>`, or beanstalkd's. A relative path is relative to the directory the process is in when it first connects, and reconnects use the same one. A missing file counts as a server that's restarting, as Tuber removes it when it's shut down.
+
 ## 0.16.1 (December 10 2026)
 
 Fixes `cons.default` not putting a key's interval back after a restart of a

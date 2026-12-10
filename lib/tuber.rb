@@ -72,7 +72,7 @@ class Tuber
   end
 
   # Returns Tuber::Rates object for the intervals of the server's `rate:`
-  # keys: how often each key's jobs start (Tuber after 0.23.0).
+  # keys: how often each key's jobs start (Tuber 0.24.0+).
   #
   # @return [Tuber::Rates] rates object
   # @api public
