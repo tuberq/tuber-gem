@@ -3,9 +3,10 @@
 class Tuber
   # Reads the body of an OK reply. Every one the server sends is flat YAML:
   # `key: value` lines (stats, stats-job, stats-tube, stats-group, stats-con,
-  # stats-idp) or `- item` lines (list-tubes, list-tubes-watched, list-cons,
-  # list-groups), after a `---` line. Also reads the `key=value` words tuber puts on a
-  # RESERVED line (see .reserve_fields) and a con-set reply (see .words).
+  # stats-rate, stats-idp) or `- item` lines (list-tubes, list-tubes-watched,
+  # list-cons, list-rates, list-groups), after a `---` line. Also reads the
+  # `key=value` words tuber puts on a RESERVED line (see .reserve_fields) and
+  # a con-set or rate-set reply (see .words).
   #
   # A YAML loader guesses each bare value's type, so a key `12345` came back
   # an Integer, `yes` came back true and `2026-12-09` raised. This reads each
@@ -21,10 +22,11 @@ class Tuber
     # stats.
     TEXT_FIELDS = {
       'stats' => %w[id name hostname os platform version].freeze,
-      'stats-job' => %w[tube state idempotency-key group after-group concurrency-key].freeze,
+      'stats-job' => %w[tube state idempotency-key group after-group concurrency-key rate-key].freeze,
       'stats-tube' => %w[name].freeze,
       'stats-group' => %w[name].freeze,
       'stats-con' => %w[key].freeze,
+      'stats-rate' => %w[key].freeze,
       'stats-idp' => %w[tube key state].freeze,
     }.freeze
 

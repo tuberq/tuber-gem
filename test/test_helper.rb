@@ -98,6 +98,29 @@ class MiniTest::Unit::TestCase
     skip "requires a Tuber server with con-set" unless tuber_cons?
   end
 
+  # Whether the server has rate: keys. A tuber up to 0.23.0, and beanstalkd,
+  # answer UNKNOWN_COMMAND to list-rates.
+  def tuber_rates?
+    if $tuber_rates.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        client.rates.list
+        $tuber_rates = true
+      rescue Tuber::UnknownCommandError
+        $tuber_rates = false
+      ensure
+        client.close
+      end
+    end
+    $tuber_rates
+  end
+
+  # Skips the current test unless the server has rate: keys.
+  def require_rates!
+    require_tuber!
+    skip "requires a Tuber server with rate: keys" unless tuber_rates?
+  end
+
   # Skips the current test unless the server has list-groups, and with it
   # stats-idp: both came in Tuber 0.23.0. An older one answers
   # UNKNOWN_COMMAND.

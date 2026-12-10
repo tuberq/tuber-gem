@@ -130,7 +130,7 @@ describe Tuber::Cons do
         assert_raises(ArgumentError) { @cons.default(@key, interval: 0) }
         assert_raises(ArgumentError) { @cons.default("bad key", limit: 1) }
       end
-      assert_empty @client.connection.instance_variable_get(:@con_defaults)
+      assert_empty @client.connection.instance_variable_get(:@key_defaults)
     end
 
     it "keeps the default a refused one would have replaced" do
@@ -141,7 +141,7 @@ describe Tuber::Cons do
         .raises(Tuber::UnexpectedResponse.from_status('OUT_OF_MEMORY', refused))
 
       assert_raises(Tuber::OutOfMemoryError) { @cons.default(@key, interval: 500) }
-      assert_equal({ @key => ["con-set #{@key} limit=4 if-limit=-"] }, @client.connection.instance_variable_get(:@con_defaults))
+      assert_equal({ "con:#{@key}" => ["con-set #{@key} limit=4 if-limit=-"] }, @client.connection.instance_variable_get(:@key_defaults))
     end
 
     it "keeps a default when another command is refused first" do
@@ -150,7 +150,7 @@ describe Tuber::Cons do
         .raises(Tuber::UnexpectedResponse.from_status('BAD_FORMAT', 'watch jobs 2'))
 
       assert_raises(Tuber::BadFormatError) { @cons.default(@key, limit: 4) }
-      assert_equal({ @key => ["con-set #{@key} limit=4 if-limit=-"] }, @client.connection.instance_variable_get(:@con_defaults))
+      assert_equal({ "con:#{@key}" => ["con-set #{@key} limit=4 if-limit=-"] }, @client.connection.instance_variable_get(:@key_defaults))
     end
 
     it "refuses, sending nothing, a set with nothing to set" do
@@ -410,7 +410,7 @@ describe Tuber::Cons do
       assert_raises(Tuber::UnknownCommandError) { @cons.list }
 
       assert_raises(Tuber::UnknownCommandError) { @cons.default(@key, limit: 1) }
-      assert_empty @beanstalk.connection.instance_variable_get(:@con_defaults), "a refused default is forgotten"
+      assert_empty @beanstalk.connection.instance_variable_get(:@key_defaults), "a refused default is forgotten"
       @beanstalk.connection.reconnect!
     end
   end

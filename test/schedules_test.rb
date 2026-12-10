@@ -41,6 +41,14 @@ describe Tuber::Schedules do
       assert_equal [[@owner, "rollup"]], @schedules.list(@owner)
     end
 
+    it "stores an entry's rate: key" do
+      require_rates!
+      @schedules.sync(@owner) do |s|
+        s.add "poll", tube: "gemtest.sched", every: 60, body: "poll", con: "shop-9", rate: "shopify"
+      end
+      assert_equal "con:shop-9 rate:shopify", @schedules.stats(@owner, "poll").tags
+    end
+
     it "lands each option in the entry tuber stores" do
       @schedules.sync(@owner) do |s|
         s.add "nightly", tube: "gemtest.sched", cron: "0 2 * * *", zone: "Australia/Melbourne",
@@ -339,6 +347,12 @@ describe Tuber::Schedules::Builder do
     assert_equal "nightly splat.maintenance 1024 0 120 2 idp:nightly:300 con:maintenance catchup:300 " \
                  "0 2 * * * Australia/Melbourne", entry.line
     assert_equal Encoding::BINARY, entry.body.encoding
+  end
+
+  it "writes a rate: key with the other tags" do
+    @builder.add "poll", tube: "t", every: 60, body: "b", con: "shop-9", rate: "shopify"
+    assert_equal "poll t 65536 0 120 1 con:shop-9 rate:shopify every 60s", @builder.entries.first.line
+    assert_raises(ArgumentError) { @builder.add "bad", tube: "t", every: 60, body: "b", rate: ["shopify", 500] }
   end
 
   it "counts the body in bytes" do

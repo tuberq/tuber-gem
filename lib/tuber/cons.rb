@@ -6,6 +6,11 @@ class Tuber
   # are reserved at once, and an interval, the least time between reserves
   # of its jobs, across every tube and worker. Tuber 0.22.0 and later.
   #
+  # On a Tuber after 0.23.0, set an interval on a `rate:` key instead (see
+  # Tuber::Rates). It does the same, outlasts a restart on a tuber with a
+  # WAL, and leaves the job's one `con:` key for something else. Tuber
+  # deprecates a `con:` key's interval there, and drops it by 1.0.
+  #
   # A key's limit is its setting if it has one, overriding every job's `:N`
   # (`con: [key, n]`), up or down. Otherwise it's the strictest `:N` among
   # its ready and reserved jobs, 1 if none declares one. A key waiting out its
@@ -163,16 +168,7 @@ class Tuber
       commands << command(key, limit, KEEP, nil, KEEP) unless limit.equal?(KEEP)
       commands << command(key, KEEP, interval, KEEP, nil) unless interval.equal?(KEEP)
 
-      connection = client.connection
-      previous = connection.add_con_default(key, commands)
-      begin
-        results = commands.map { |command| result(connection.transmit(command)) }
-      rescue Tuber::UnexpectedResponse => ex
-        # Only a refusal of one of these: the transmit can first heal the
-        # socket, and a refusal of that replay is another command's.
-        connection.remove_con_default(key, commands, previous) if commands.include?(ex.cmd)
-        raise
-      end
+      results = client.connection.transmit_default("con:#{key}", commands).map { |res| result(res) }
       SetResult.new(results.last.limit, results.last.interval, results.all?(&:applied?))
     end
 

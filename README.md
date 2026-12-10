@@ -239,8 +239,8 @@ Jobs are in one of three states:
 - **delay** — seconds to wait before the job becomes ready (default: 0)
 - **ttr** — time to run, seconds a worker has to finish the job (default: 120)
 
-On Tuber, `put` also takes `idp:`, `con:`, `grp:` and `aft:` (see below). Their
-keys are up to 200 bytes of letters, digits and `- + / ; . $ _ ( )`, not
+On Tuber, `put` also takes `idp:`, `con:`, `rate:`, `grp:` and `aft:` (see below).
+Their keys are up to 200 bytes of letters, digits and `- + / ; . $ _ ( )`, not
 starting with `-`. `put` raises `ArgumentError` before sending anything for a
 key outside that, or for a `pri`, `delay` or `ttr` that isn't a whole number, so
 a key built from user input can't break the command line.
@@ -461,7 +461,9 @@ The second job won't be reserved until the first is deleted, released, or buried
 `tuber.cons.set` gives a key settings in the server: a limit, which overrides
 every job's `[key, n]` at once, up or down, and an interval, the least time in
 milliseconds between starts of its jobs, across every tube and worker. To
-scrape a site that allows 2 requests a second, 4 at a time:
+scrape a site that allows 2 requests a second, 4 at a time (on a Tuber after
+0.23.0, put the interval on a [rate key](#rate-keys-tuber-after-0230) instead:
+Tuber deprecates `con:` intervals there, and drops them by 1.0):
 
 ```ruby
 tuber.cons.set("shopify", limit: 4, interval: 500)
@@ -514,6 +516,66 @@ takes effect only once the key has none: change a key's settings with a plain
 From Tuber 0.22.0 a job's `concurrency_limit`, in `reserve_stats` and `stats`,
 is its key's limit in force, not the `n` the job was put with. Tuber deprecates
 `[key, n]` in favour of the key's settings, and drops it at 1.0.
+
+### Rate Keys (Tuber after 0.23.0)
+
+A rate key limits how often its jobs start, across every tube and worker. The
+job names the key, and the interval, the least time in milliseconds between
+starts, is set in the server, so it can be changed for jobs already queued:
+
+```ruby
+# At most 2 requests a second to Shopify, however many workers there are
+tuber.rates.set("shopify", interval: 500)
+@tube.put order.to_json, rate: "shopify"
+```
+
+A key without an interval holds nothing back, so jobs can carry one from the
+start and be slowed later. An interval is measured from the key's last start, and
+an idle key saves nothing up, so there are no bursts. While a key waits its
+interval out, `reserve` hands out other jobs, and a reserve that's waiting takes
+the key's next job the moment it ends.
+
+`rate:` says how often jobs start and `con:` how many run at once. They're
+separate, so a job can have both:
+
+```ruby
+# One job at a time for each order, all of them within Shopify's rate limit
+@tube.put order.to_json, con: "order-#{order.id}", rate: "shopify"
+```
+
+`nil` clears an interval, and an `ActiveSupport::Duration` works as one.
+`interval: 0` raises `ArgumentError`: it could be meant as a pause, and would be
+the opposite. To pause, use `tube.pause`, or `tuber.cons.set(key, limit: 0)` for a
+con key.
+
+`if_interval:` makes `set` a compare-and-set, so a worker that's throttled can
+back off without ten workers each doubling the interval:
+
+```ruby
+rescue TooManyRequests
+  seen = (job.reserve_stats || job.stats).rate_interval
+  slower = (seen * 2).clamp(1000, Tuber::Rates::MAX_INTERVAL)
+  tuber.rates.set("shopify", interval: slower, if_interval: seen)
+```
+
+All but the first get `applied?` false, and the interval in force.
+
+`tuber.rates.stats("shopify")` shows the key's interval, how long until it lets
+another job start, and its ready jobs; `tuber.rates.list` lists the keys with an
+interval.
+
+With a WAL (`-b`), Tuber keeps intervals over a restart. Without one, register
+your app's with `default` when it starts. The connection sends it now and on every
+reconnect, each time only if the key has none:
+
+```ruby
+tuber.rates.default("shopify", interval: 500)
+```
+
+As with `cons.default`, a key keeps an interval it has, so change one with `set`.
+
+An older Tuber refuses a put with `rate:`, raising `Tuber::BadFormatError`, so
+upgrade the server before the apps that use it.
 
 ### Weighted Tubes (Tuber only)
 
@@ -640,7 +702,7 @@ result.to_h  # => {added: 3, changed: 0, removed: 0, unchanged: 0}
 | `every:` | Seconds, or `"10m"`, `"1h"`, `"1d"`, aligned to the Unix epoch; `offset:` shifts it |
 | `spec:` | The spec as tuber reads it, instead of `cron:` or `every:` |
 | `pri:`, `delay:`, `ttr:` | As for `put`, with the same defaults |
-| `idp:`, `con:`, `grp:`, `aft:` | As for `put`: `idp: "key"` or `["key", ttl]`, `con: "key"` or `["key", limit]` |
+| `idp:`, `con:`, `rate:`, `grp:`, `aft:` | As for `put`: `idp: "key"` or `["key", ttl]`, `con: "key"` or `["key", limit]` |
 | `catchup:` | For ticks missed while tuber was down: `:once` (default) fires once for the gap, an Integer fires it only if at most that many seconds late, `:never` skips it |
 
 A `con:` value is a key, not a number: every job with `con: "maintenance"`

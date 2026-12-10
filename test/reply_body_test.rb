@@ -23,7 +23,7 @@ describe Tuber::ReplyBody do
       f = fields("tube=maintenance-x pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0 " \
                  "disconnects=0 releases=2 buries=0 kicks=0 idempotency-key=12345 " \
                  "idempotency-ttl=300 group=2026-12-09 after-group=yes concurrency-key=true " \
-                 "concurrency-limit=2")
+                 "concurrency-limit=2 rate-key=007 rate-interval=500")
 
       assert_equal "maintenance-x", f['tube']
       assert_equal 100, f['pri']
@@ -35,6 +35,8 @@ describe Tuber::ReplyBody do
       assert_equal "yes", f['after-group']
       assert_equal "true", f['concurrency-key']
       assert_equal 2, f['concurrency-limit']
+      assert_equal "007", f['rate-key']
+      assert_equal 500, f['rate-interval']
     end
 
     it "keeps keys it doesn't know, in any order" do
@@ -211,6 +213,14 @@ describe Tuber::ReplyBody do
       stats = parse("stats-tube t", "---\nname: \"t\"\nbury-rate: 0.250000\nprocessing-time-ewma: 12.000000\n")
       assert_equal 0.25, stats['bury-rate']
       assert_equal 12.0, stats['processing-time-ewma']
+    end
+  end
+
+  describe "for stats-rate and list-rates" do
+    it "keeps a key named with digits as text" do
+      stats = parse("stats-rate 12345", "---\nkey: 12345\ninterval: 500\ninterval-left: 0\nready: 2\n")
+      assert_equal({ "key" => "12345", "interval" => 500, "interval-left" => 0, "ready" => 2 }, stats)
+      assert_equal %w[12345 shopify], parse("list-rates", "---\n- 12345\n- shopify\n")
     end
   end
 

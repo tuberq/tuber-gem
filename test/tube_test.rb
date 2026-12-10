@@ -67,6 +67,7 @@ describe Tuber::Tube do
       [
         { idp: "two words" }, { idp: "" }, { idp: "-dash-first" }, { idp: "a" * 201 }, { idp: "a:b" },
         { idp: "café" }, { idp: ["k", -1] }, { idp: ["k", 1, 2] }, { con: ["db", 0] }, { con: "" },
+        { rate: "two words" }, { rate: "" }, { rate: "a:500" }, { rate: "x\r\ndelete 1" },
         { grp: "tab\tbed" }, { aft: "new\nline" }, { grp: "self", aft: "self" },
         { pri: -1 }, { delay: 1.5 }, { ttr: 2**32 }, { ttr: "" },
       ].each do |options|
@@ -204,6 +205,17 @@ describe Tuber::Tube do
       @tube.put "data", con: ["db", 3]
     end
 
+    it "should append rate tag" do
+      @connection.expects(:transmit).with("put 65536 0 120 4 rate:shopify\r\ndata").returns({status: "INSERTED", id: "1"})
+      @tube.put "data", rate: "shopify"
+    end
+
+    it "should say where the number goes when rate is given one" do
+      @connection.expects(:transmit).never
+      error = assert_raises(ArgumentError) { @tube.put "data", rate: ["shopify", 500] }
+      assert_match(/invalid rate:.*Rates#set/, error.message)
+    end
+
     it "should append grp tag" do
       @connection.expects(:transmit).with("put 65536 0 120 4 grp:batch-1\r\ndata").returns({status: "INSERTED", id: "1"})
       @tube.put "data", grp: "batch-1"
@@ -214,9 +226,9 @@ describe Tuber::Tube do
       @tube.put "data", aft: "batch-0"
     end
 
-    it "should append all four tags" do
-      @connection.expects(:transmit).with("put 65536 0 120 4 idp:key:60 con:db:2 grp:g1 aft:g0\r\ndata").returns({status: "INSERTED", id: "1"})
-      @tube.put "data", idp: ["key", 60], con: ["db", 2], grp: "g1", aft: "g0"
+    it "should append all five tags" do
+      @connection.expects(:transmit).with("put 65536 0 120 4 idp:key:60 con:db:2 rate:api grp:g1 aft:g0\r\ndata").returns({status: "INSERTED", id: "1"})
+      @tube.put "data", idp: ["key", 60], con: ["db", 2], rate: "api", grp: "g1", aft: "g0"
     end
 
     it "should send plain put without tags" do

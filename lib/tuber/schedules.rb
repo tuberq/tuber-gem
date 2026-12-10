@@ -200,6 +200,7 @@ class Tuber
       #   the tube — buried included, so a buried job stops the entry until
       #   it is kicked or deleted.
       # @param [String, Array] con Concurrency key, or [key, limit], as for a put
+      # @param [String] rate Rate key, as for a put (Tuber after 0.23.0)
       # @param [String] grp Group key, as for a put
       # @param [String] aft After-group key, as for a put
       # @param [Symbol, Integer, false] catchup What a tick missed while
@@ -210,7 +211,8 @@ class Tuber
       # @raise [ArgumentError] Something tuber would refuse, or that would
       #   break the line
       def add(name, tube:, body:, cron: nil, zone: nil, every: nil, offset: nil, spec: nil,
-              pri: nil, delay: nil, ttr: nil, idp: nil, con: nil, grp: nil, aft: nil, catchup: :once)
+              pri: nil, delay: nil, ttr: nil, idp: nil, con: nil, rate: nil, grp: nil, aft: nil,
+              catchup: :once)
         name = Schedules.name!("name", name)
         tube = Schedules.name!("tube", tube)
         raise ArgumentError, "schedule #{name.inspect} added twice" if @entries.any? { |e| e.name == name }
@@ -228,7 +230,7 @@ class Tuber
                  Integer(delay || config.default_put_delay),
                  Integer(ttr || config.default_put_ttr),
                  serialized.bytesize]
-        words.concat(tags(name, idp: idp, con: con, grp: grp, aft: aft, catchup: catchup))
+        words.concat(tags(name, idp: idp, con: con, rate: rate, grp: grp, aft: aft, catchup: catchup))
         words << spec_text(name, cron: cron, zone: zone, every: every, offset: offset, spec: spec)
         @entries << Entry.new(name, words.join(' '), serialized)
         self

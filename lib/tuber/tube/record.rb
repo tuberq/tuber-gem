@@ -42,6 +42,8 @@ class Tuber
     # @option options [Integer] delay delay for this job
     # @option options [String, Array] idp idempotency key, or [key, ttl] pair
     # @option options [String, Array] con concurrency key, or [key, limit] pair
+    # @option options [String] rate rate key: how often its jobs start is set
+    #   with Tuber::Rates#set (Tuber after 0.23.0: an older one refuses the put)
     # @option options [String] grp group key for this job
     # @option options [String] aft after-group key (run after group completes)
     # @return [Hash{String => String, Number}] beanstalkd command response
@@ -127,7 +129,7 @@ class Tuber
       raise
     end
 
-    # Keys for idp:, con:, grp: and aft: follow tuber's tube-name rules
+    # Keys for idp:, con:, rate:, grp: and aft: follow tuber's tube-name rules
     # (is_valid_key in tuber's src/protocol.rs).
     KEY = %r{\A[A-Za-z0-9+/;.$_()][A-Za-z0-9\-+/;.$_()]*\z}
 
@@ -138,7 +140,7 @@ class Tuber
     # read each as an unsigned 32-bit number.
     MAX_NUMBER = 2**32 - 1
 
-    # The tags a put carries for its :idp, :con, :grp and :aft options.
+    # The tags a put carries for its :idp, :con, :rate, :grp and :aft options.
     # Tuber::Schedules builds its entries' tags here too: every fire is a put
     # carrying them.
     #
@@ -155,6 +157,7 @@ class Tuber
       tags = []
       tags << keyed_tag(:idp, options[:idp], min: 0) if options[:idp]
       tags << keyed_tag(:con, options[:con], min: 1) if options[:con]
+      tags << rate_tag(options[:rate]) if options[:rate]
       tags << "grp:#{key(:grp, options[:grp])}" if options[:grp]
       tags << "aft:#{key(:aft, options[:aft])}" if options[:aft]
       if options[:grp] && options[:grp].to_s == options[:aft].to_s
@@ -211,6 +214,21 @@ class Tuber
       "#{name}:#{key(name, raw_key)}:#{n}"
     end
     private_class_method :keyed_tag
+
+    # A rate: tag: a key with no number, unlike idp: and con:, so a pair gets
+    # an error saying where the number goes.
+    #
+    # @return [String]
+    # @raise [ArgumentError]
+    # @api private
+    def self.rate_tag(value)
+      if value.is_a?(Array)
+        raise ArgumentError, "invalid rate: #{value.inspect}: a key on its own. Set its interval with Tuber::Rates#set"
+      end
+
+      "rate:#{key(:rate, value)}"
+    end
+    private_class_method :rate_tag
 
     # Peek at next job within this tube in given `state`.
     #
