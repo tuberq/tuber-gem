@@ -20,15 +20,24 @@ end)
 # Stands between a client and the real server, so a test can take the server
 # away and bring it back on the same port: #stop closes the listener and every
 # connection through it, so connects are refused, as when the server is down;
-# #start listens again.
+# #start listens again. #drop_next accepts connections only to close them, as
+# a Docker port forward does while its container restarts.
 class OutageProxy
-  attr_reader :port, :accepted
+  # How many connections reached the server, and how many were dropped.
+  attr_reader :port, :accepted, :dropped
 
   def initialize(upstream_host, upstream_port)
     @upstream = [upstream_host, upstream_port]
     @port = nil
     @accepted = 0
+    @dropped = 0
+    @to_drop = 0
     start
+  end
+
+  # Closes the next +count+ connections as soon as they're accepted.
+  def drop_next(count)
+    @to_drop = count
   end
 
   def start
@@ -38,6 +47,12 @@ class OutageProxy
     @acceptor = Thread.new do
       loop do
         client = @listener.accept
+        if @to_drop > 0
+          @to_drop -= 1
+          @dropped += 1
+          client.close
+          next
+        end
         upstream = TCPSocket.new(*@upstream)
         @accepted += 1
         @sockets.push(client, upstream)
@@ -1162,6 +1177,136 @@ describe Tuber::Connection do
       @client.jobs.find(id)&.delete if id
     end
   end # server that stays down past the reconnect
+
+  describe 'for a connect that drops before its tube state is back' do
+    # A Docker port forward while the container restarts, or a server that
+    # accepts before it's ready: the connect goes through and the socket
+    # closes while the tube state is replayed on it. Only refused connects
+    # counted against the tries, so the first such drop raised NotConnected
+    # with the rest of them unspent.
+    before do
+      @proxy = OutageProxy.new(tuber_host, tuber_port)
+      @client = Tuber.new("127.0.0.1:#{@proxy.port}")
+      @client.tubes.use('replay-used')
+      @client.tubes.watch('replay-a')
+      @client.tubes.watch('replay-b')
+      @client.tubes.ignore('default')
+    end
+
+    after do
+      @client.close rescue nil
+      @proxy.stop rescue nil
+    end
+
+    # Cuts every connection, and drops the next +count+ made.
+    def restart_dropping(count)
+      @proxy.stop
+      @proxy.drop_next(count)
+      @proxy.start
+    end
+
+    def assert_tube_state
+      assert_equal 'replay-used', @client.tubes.used.name
+      assert_equal %w[replay-a replay-b], @client.tubes.watched.map(&:name).sort
+    end
+
+    it "spends a try of reconnect! on each, then replays it all" do
+      restart_dropping(2)
+
+      @client.reconnect!(tries: 3, retry_interval: 0.01)
+
+      assert_equal 2, @proxy.dropped
+      assert_tube_state
+    end
+
+    it "raises NotConnected, saying why, once reconnect!'s tries are spent" do
+      restart_dropping(10)
+
+      err = assert_raises(Tuber::NotConnected) { @client.reconnect!(tries: 3, retry_interval: 0.01) }
+
+      assert_equal 3, @proxy.dropped
+      assert_match(/EOFError|ECONNRESET|EPIPE/, err.message)
+      refute_nil err.cause
+      assert_nil @client.connection.connection
+    end
+
+    it "counts refused and dropped connects against the same tries" do
+      restart_dropping(10)
+      refusals = 1
+      @client.connection.singleton_class.prepend(Module.new do
+        define_method(:establish_connection) do
+          refusals -= 1
+          raise Errno::ECONNREFUSED if refusals >= 0
+          super()
+        end
+        protected :establish_connection
+      end)
+
+      assert_raises(Tuber::NotConnected) { @client.reconnect!(tries: 3, retry_interval: 0.01) }
+
+      assert_equal 2, @proxy.dropped
+    end
+
+    it "waits the retry interval after each" do
+      restart_dropping(2)
+      waits = []
+      @client.connection.stubs(:sleep).with { |secs| waits << secs }
+
+      @client.reconnect!(tries: 3, retry_interval: 0.25)
+
+      assert_equal [0.25, 0.25], waits
+    end
+
+    it "spends the tries of the reconnect a command makes, then sends it again" do
+      restart_dropping(2)
+
+      res = @client.connection.transmit('list-tube-used', retry_interval: 0.01)
+
+      assert_equal 'replay-used', res[:id]
+      assert_equal 2, @proxy.dropped
+      assert_tube_state
+    end
+
+    it "makes one try for a command on a connection already given up on" do
+      # Fail fast while the server is down: the next command tries again.
+      @client.connection.send(:_drop_socket)
+      @proxy.drop_next(10)
+
+      assert_raises(Tuber::NotConnected) { @client.tubes.used }
+
+      assert_equal 1, @proxy.dropped
+    end
+
+    it "doesn't try again when the server refuses part of the tube state" do
+      # It's up and answering, and would refuse it every time.
+      accepted = @proxy.accepted
+      @client.connection.singleton_class.prepend(Module.new do
+        private def _round_trip(command, body = nil)
+          return "BAD_FORMAT" if command == 'watch replay-b'
+          super
+        end
+      end)
+
+      assert_raises(Tuber::BadFormatError) { @client.reconnect!(tries: 3, retry_interval: 0.01) }
+
+      assert_equal accepted + 1, @proxy.accepted
+      refute_nil @client.connection.connection
+    end
+
+    it "stops trying when #close runs meanwhile" do
+      restart_dropping(1000)
+      worker = Thread.new do
+        Thread.current.report_on_exception = false
+        @client.reconnect!(tries: 1000, retry_interval: 0.1)
+      end
+      Timeout.timeout(5) { Thread.pass until @proxy.dropped > 0 }
+      @client.close
+
+      assert_raises(Tuber::NotConnected) { Timeout.timeout(5) { worker.value } }
+      assert_nil @client.connection.connection
+    end
+  end # connect that drops before its tube state is back
+
   describe 'for drain and undrain commands' do
     it "should return DRAINING status for drain command" do
       @bc = Tuber::Connection.new('localhost')

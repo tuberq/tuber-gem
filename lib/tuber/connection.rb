@@ -467,7 +467,9 @@ class Tuber
     # itself once the server is back.
     #
     # @param [Integer, nil] tries Maximum number of connect attempts, nil for
-    #   the configured default (see Tuber::Configuration#connect_retries)
+    #   the configured default (see Tuber::Configuration#connect_retries). A
+    #   connect whose socket drops before the tube state is back on it is a
+    #   failed attempt, as a refused one is.
     # @param [Numeric, nil] retry_interval Seconds to wait between attempts,
     #   nil for the configured default
     # @return [Tuber::Connection] self
@@ -485,7 +487,6 @@ class Tuber
         @closed = false
         _reconnect(tries: tries || _connect_tries,
                    retry_interval: retry_interval || config.connect_retry_interval)
-        _initialize_tubes
       end
       self
     end
@@ -680,8 +681,8 @@ class Tuber
     # command goes out on the new socket before its tube state is back: a put
     # slipped in between would land in the default tube.
     #
-    # @raise [Tuber::NotConnected] The socket failed partway. It is dropped,
-    #   so the next command reconnects and replays it all again.
+    # @raise [IOError, SystemCallError] The socket failed partway. #_connect,
+    #   which calls this, drops it and counts a failed connect attempt.
     # @raise [Tuber::UnexpectedResponse] The server refused a command. The
     #   socket is kept, with the state replayed before it.
     def _initialize_tubes
@@ -705,9 +706,6 @@ class Tuber
           warn "tuber: #{ex.status} to #{command.inspect} on reconnect: con: key #{key}'s settings weren't put back"
         end
       end
-    rescue EOFError, Errno::ECONNRESET, Errno::EPIPE, IOError, *TIMEOUT_ERRORS => ex
-      _drop_socket
-      _raise_not_connected!(ex)
     end
 
     # One command of #_initialize_tubes. Callers hold the mutex.
@@ -1058,8 +1056,7 @@ class Tuber
       @mutex.synchronize do
         return if @connection || @closed
 
-        _reconnect(tries: 1)
-        _initialize_tubes if init
+        _reconnect(tries: 1, init: init)
       end
     end
 
@@ -1076,19 +1073,22 @@ class Tuber
       @mutex.synchronize do
         return unless @connection.nil? || @connection.equal?(socket)
 
-        _reconnect(tries: _connect_tries, retry_interval: retry_interval)
-        _initialize_tubes if init
+        _reconnect(tries: _connect_tries, retry_interval: retry_interval, init: init)
       end
     end
 
-    # Drops the current socket and connects again.
+    # Drops the current socket, connects again, and replays the tube state
+    # onto the new socket. Callers hold the mutex.
     #
     # @param [Integer] tries The maximum number of attempts to reconnect
     # @param [Numeric] retry_interval The time to wait before the next attempt
+    # @param [Boolean] init Whether to replay the tube state
     # @raise [Tuber::NotConnected] Every attempt failed
-    def _reconnect(tries: MAX_RETRIES, retry_interval: DEFAULT_RETRY_INTERVAL)
+    # @raise [Tuber::UnexpectedResponse] The server refused part of the tube
+    #   state (see #_initialize_tubes)
+    def _reconnect(tries: MAX_RETRIES, retry_interval: DEFAULT_RETRY_INTERVAL, init: true)
       _drop_socket
-      _connect(tries: tries, retry_interval: retry_interval)
+      _connect(tries: tries, retry_interval: retry_interval, init: init)
     end
 
     # Closes the socket, if there is one. Unlike #close, the connection
@@ -1107,11 +1107,19 @@ class Tuber
       end
     end
 
-    # Connects, retrying while the server is refusing or unreachable. Any
-    # other failure, such as Errno::EADDRNOTAVAIL with the local ports used
-    # up, isn't retried but raises NotConnected all the same, as a failed
-    # Connection.new does: a reconnect before a command must not let a raw
-    # Errno out to a caller rescuing Tuber::NotConnected.
+    # Connects, and with +init+ replays the tube state, retrying while the
+    # server is refusing or unreachable. Any other failure, such as
+    # Errno::EADDRNOTAVAIL with the local ports used up, isn't retried but
+    # raises NotConnected all the same, as a failed Connection.new does: a
+    # reconnect before a command must not let a raw Errno out to a caller
+    # rescuing Tuber::NotConnected.
+    #
+    # An attempt isn't over until the tube state is back. Something can take
+    # the connect for a server that isn't there yet, as a Docker port forward
+    # does while its container restarts, and the socket then drops on the
+    # first command of the replay. That is a failed attempt like a refused
+    # connect, and the next one replays it all again. A replay the server
+    # refuses isn't tried again: it's up, and would refuse it every time.
     #
     # A connection closed with #close stays closed, even when that happens in
     # another thread while this waits between attempts or connects: it stops
@@ -1120,23 +1128,31 @@ class Tuber
     #
     # @param [Integer] tries The maximum number of connect attempts
     # @param [Numeric] retry_interval The time to wait between attempts
+    # @param [Boolean] init Whether to replay the tube state
     # @raise [Tuber::NotConnected] Every attempt failed, naming why, or the
     #   connection was closed
-    def _connect(tries: MAX_RETRIES, retry_interval: DEFAULT_RETRY_INTERVAL)
-      loop do
-        _raise_not_connected! if @closed
+    # @raise [Tuber::UnexpectedResponse] The server refused part of the tube
+    #   state (see #_initialize_tubes)
+    def _connect(tries: MAX_RETRIES, retry_interval: DEFAULT_RETRY_INTERVAL, init: false)
+      until @closed
         begin
           establish_connection
-          break
-        rescue *CONNECT_ERRORS => ex
+          break if @closed
+
+          _initialize_tubes if init
+          return
+        rescue UnexpectedResponse
+          raise
+        rescue *CONNECT_ERRORS, IOError => ex
+          _drop_socket
           tries -= 1
           _raise_not_connected!(ex) if tries <= 0
           sleep(retry_interval || DEFAULT_RETRY_INTERVAL)
         rescue StandardError => ex
+          _drop_socket
           _raise_not_connected!(ex)
         end
       end
-      return unless @closed
 
       _drop_socket
       _raise_not_connected!
