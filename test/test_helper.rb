@@ -21,7 +21,8 @@ class MiniTest::Unit::TestCase
   # TUBER_TEST_ADDRESS when localhost:11300 isn't the server you mean
   # (e.g. TUBER_TEST_ADDRESS=127.0.0.1 when another queue holds the IPv6 port,
   # or 127.0.0.1:11399 for a server built from a branch). The tests of the
-  # address defaults still expect a server on localhost:11300.
+  # address defaults still expect a server on localhost:11300. They connect to
+  # it and send nothing: it can be another project's, with real jobs in it.
   def tuber_address
     ENV.fetch('TUBER_TEST_ADDRESS', 'localhost')
   end

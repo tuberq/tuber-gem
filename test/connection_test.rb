@@ -403,7 +403,7 @@ describe Tuber::Connection do
 
   describe 'for #transmit' do
     before do
-      @host = 'localhost'
+      @host = tuber_address
       @bc = Tuber::Connection.new(@host)
     end
 
@@ -975,7 +975,7 @@ describe Tuber::Connection do
 
   describe 'for #close' do
     before do
-      @host = 'localhost'
+      @host = tuber_address
       @bc = Tuber::Connection.new(@host)
     end
 
@@ -1458,7 +1458,7 @@ describe Tuber::Connection do
 
   describe 'for drain and undrain commands' do
     it "should return DRAINING status for drain command" do
-      @bc = Tuber::Connection.new('localhost')
+      @bc = Tuber::Connection.new(tuber_address)
       TCPSocket.any_instance.stubs(:write)
       TCPSocket.any_instance.expects(:readline).returns("DRAINING\r\n")
       res = @bc.transmit("drain")
@@ -1466,7 +1466,7 @@ describe Tuber::Connection do
     end
 
     it "should return NOT_DRAINING status for undrain command" do
-      @bc = Tuber::Connection.new('localhost')
+      @bc = Tuber::Connection.new(tuber_address)
       TCPSocket.any_instance.stubs(:write)
       TCPSocket.any_instance.expects(:readline).returns("NOT_DRAINING\r\n")
       res = @bc.transmit("undrain")
@@ -1474,7 +1474,7 @@ describe Tuber::Connection do
     end
 
     it "should still raise DrainingError for non-drain commands" do
-      @bc = Tuber::Connection.new('localhost')
+      @bc = Tuber::Connection.new(tuber_address)
       TCPSocket.any_instance.stubs(:write)
       TCPSocket.any_instance.expects(:readline).times(3).returns("DRAINING\r\n")
       assert_raises(Tuber::DrainingError) { @bc.transmit("put 0 0 100 4\r\ntest") }
@@ -1486,7 +1486,7 @@ describe Tuber::Connection do
     # (--max-storage-bytes) is spent. It must raise like OUT_OF_MEMORY does,
     # not come back as a hash a caller would read as a successful put.
     it "should raise" do
-      @bc = Tuber::Connection.new('localhost')
+      @bc = Tuber::Connection.new(tuber_address)
       TCPSocket.any_instance.stubs(:write)
       TCPSocket.any_instance.expects(:readline).returns("OUT_OF_STORAGE\r\n")
       err = begin
