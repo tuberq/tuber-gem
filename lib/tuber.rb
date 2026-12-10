@@ -62,8 +62,8 @@ class Tuber
     @schedules ||= Schedules.new(self)
   end
 
-  # Returns Tuber::Cons object for the settings of the server's `con:` keys:
-  # a limit and an interval between starts (Tuber 0.22.0+).
+  # Returns Tuber::Cons object for the limits of the server's `con:` keys:
+  # how many of each key's jobs run at once (Tuber 0.22.0+).
   #
   # @return [Tuber::Cons] cons object
   # @api public

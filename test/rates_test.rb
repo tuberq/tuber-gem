@@ -34,6 +34,27 @@ describe Tuber::Rates do
     sent
   end
 
+  # Yields a maker of ActiveSupport::Durations: a stand-in with what the gem
+  # reads, #to_f in seconds, where ActiveSupport isn't loaded.
+  def with_durations
+    unless defined?(ActiveSupport::Duration)
+      made = true
+      Object.const_set(:ActiveSupport, Module.new)
+      ActiveSupport.const_set(:Duration, Class.new do
+        def initialize(seconds)
+          @seconds = seconds
+        end
+
+        def to_f
+          @seconds.to_f
+        end
+      end)
+    end
+    yield(made ? ->(s) { ActiveSupport::Duration.new(s) } : ->(s) { ActiveSupport::Duration.build(s) })
+  ensure
+    Object.send(:remove_const, :ActiveSupport) if made
+  end
+
   describe "for what is sent" do
     # A client of its own, since the suite's teardown talks to the server on
     # @beanstalk's. Nothing reaches the server, so there's nothing to clear.
@@ -66,15 +87,39 @@ describe Tuber::Rates do
       @rates.set(@key, interval: 1000, if_interval: 0)
     end
 
+    it "takes a Duration in milliseconds" do
+      with_durations do |duration|
+        expect_rate_set("rate-set #{@key} interval=2000 if-interval=500")
+        @rates.set(@key, interval: duration.(2), if_interval: duration.(0.5))
+        expect_rate_set("rate-set #{@key} interval=7")
+        @rates.set(@key, interval: duration.(0.007))
+        assert_sends_nothing(@client) do
+          assert_raises(ArgumentError) { @rates.set(@key, interval: duration.(0.0005)) }
+        end
+      end
+    end
+
+    it "keeps a plain number in milliseconds where Numeric has in_milliseconds" do
+      skip "Numeric#in_milliseconds is already defined" if 1.respond_to?(:in_milliseconds)
+      # As ActiveSupport's core_ext/numeric/time does.
+      Numeric.class_eval { def in_milliseconds; self * 1000; end }
+      begin
+        expect_rate_set("rate-set #{@key} interval=500 if-interval=250")
+        @rates.set(@key, interval: 500, if_interval: 250)
+      ensure
+        Numeric.send(:remove_method, :in_milliseconds)
+      end
+    end
+
     it "sends a default with a check that the key has none" do
       expect_rate_set("rate-set #{@key} interval=500 if-interval=-")
       @rates.default(@key, interval: 500)
-      assert_equal({ "rate:#{@key}" => ["rate-set #{@key} interval=500 if-interval=-"] }, defaults)
+      assert_equal({ "rate:#{@key}" => "rate-set #{@key} interval=500 if-interval=-" }, defaults)
     end
 
     it "keeps a rate: key's default apart from the con: key's of the same name" do
       @client.connection.expects(:transmit).with("con-set #{@key} limit=4 if-limit=-")
-        .returns(status: 'CON_SET', body: { 'limit' => 4, 'interval' => 0 })
+        .returns(status: 'CON_SET', body: { 'limit' => 4 })
       @client.cons.default(@key, limit: 4)
       expect_rate_set("rate-set #{@key} interval=500 if-interval=-")
       @rates.default(@key, interval: 500)
@@ -94,7 +139,7 @@ describe Tuber::Rates do
       expect_rate_set("rate-set #{@key} interval=500 if-interval=-")
       @rates.default(@key, interval: 500)
       assert_raises(Tuber::UnknownCommandError) { @rates.default(@key, interval: 900) }
-      assert_equal({ "rate:#{@key}" => ["rate-set #{@key} interval=500 if-interval=-"] }, defaults)
+      assert_equal({ "rate:#{@key}" => "rate-set #{@key} interval=500 if-interval=-" }, defaults)
     end
 
     it "refuses, sending and registering nothing, a value tuber would refuse" do
@@ -102,7 +147,10 @@ describe Tuber::Rates do
         assert_raises(ArgumentError) { @rates.set("bad key", interval: 500) }
         assert_raises(ArgumentError) { @rates.set("x\r\nflush-tube default", interval: 500) }
         assert_raises(ArgumentError) { @rates.set(@key, interval: -1) }
-        assert_raises(ArgumentError) { @rates.set(@key, interval: 0.5) }
+        error = assert_raises(ArgumentError) { @rates.set(@key, interval: 0.5) }
+        assert_match(/milliseconds/, error.message)
+        assert_raises(ArgumentError) { @rates.set(@key, interval: Float::INFINITY) }
+        assert_raises(ArgumentError) { @rates.set(@key, interval: 500, if_interval: true) }
         assert_raises(ArgumentError) { @rates.set(@key, interval: Tuber::Rates::MAX_INTERVAL + 1) }
         assert_raises(ArgumentError) { @rates.set(@key, interval: 500, if_interval: "1 x=2") }
         assert_raises(ArgumentError) { @rates.stats("bad key") }

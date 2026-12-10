@@ -75,7 +75,7 @@ class Tuber
     RESERVE_COMMANDS = %w[reserve reserve-with-timeout reserve-job reserve-batch].freeze
 
     # con-set's and rate-set's replies: applied, or not because an `if-` check
-    # failed. Each has the key's settings in force after it (see
+    # failed. Each has the key's limit or interval in force after it (see
     # Tuber::Cons#set and Tuber::Rates#set).
     KEY_SET_STATES = %w[CON_SET CON_CHANGED RATE_SET RATE_CHANGED].freeze
 
@@ -541,31 +541,31 @@ class Tuber
       @tubes_watched.delete(tube_name)
     end
 
-    # Sends a con: or rate: key's defaults, and again on every new socket
-    # from now on: +commands+, each a con-set or rate-set with an if- check
-    # (see Tuber::Cons#default and Tuber::Rates#default). Later defaults for
-    # the same key replace the earlier ones.
+    # Sends a con: or rate: key's default, and again on every new socket from
+    # now on: +command+, a con-set or rate-set with an if- check (see
+    # Tuber::Cons#default and Tuber::Rates#default). A later default for the
+    # same key replaces the earlier one.
     #
-    # If the server refuses one now, the key's earlier defaults are put back,
-    # or with none it's forgotten.
+    # If the server refuses it now, the key's earlier default is put back, or
+    # with none it's forgotten.
     #
     # @param [String] name The key as a tag, e.g. "con:shopify": con: and
     #   rate: keys of one name are different keys
-    # @param [Array<String>] commands The commands to send
-    # @return [Array<Hash>] The responses, as #transmit returns them
-    # @raise [Tuber::UnexpectedResponse] The server refused one
+    # @param [String] command The command to send
+    # @return [Hash] The response, as #transmit returns it
+    # @raise [Tuber::UnexpectedResponse] The server refused it
     # @api private
-    def transmit_default(name, commands)
+    def transmit_default(name, command)
       previous = @mutex.synchronize do
         replaced = @key_defaults[name]
-        @key_defaults[name] = commands
+        @key_defaults[name] = command
         replaced
       end
-      commands.map { |command| transmit(command) }
+      transmit(command)
     rescue UnexpectedResponse => ex
-      # Only a refusal of one of these: the transmit can first heal the
+      # Only a refusal of this command: the transmit can first heal the
       # socket, and a refusal of that replay is another command's.
-      _restore_default(name, commands, previous) if commands.include?(ex.cmd)
+      _restore_default(name, command, previous) if ex.cmd == command
       raise
     end
 
@@ -682,14 +682,14 @@ class Tuber
     # would hear of that.
     #
     # Last come the con: and rate: keys' defaults (see Tuber::Cons#default
-    # and Tuber::Rates#default), each a con-set or rate-set of one setting
-    # that changes nothing if the key has it: a tuber that restarted lost
-    # them, or some of them, and this puts them back. An answer of CON_CHANGED
-    # or RATE_CHANGED means the key had it already. One refused, as by a
-    # server rolled back to a tuber without the command, is skipped with a
-    # warning and the rest are sent: raised from here, the refusal would
-    # stand in for the error that made the connection reconnect, so a put
-    # that may have gone in would be reported as refused.
+    # and Tuber::Rates#default), each a con-set or rate-set that changes
+    # nothing if the key has one set: a tuber that restarted may have lost
+    # them, and this puts them back. An answer of CON_CHANGED or RATE_CHANGED
+    # means the key had one already. One refused, as by a server rolled back
+    # to a tuber without the command, is skipped with a warning and the rest
+    # are sent: raised from here, the refusal would stand in for the error
+    # that made the connection reconnect, so a put that may have gone in
+    # would be reported as refused.
     #
     # Callers hold the mutex from the connect until this returns, so no other
     # command goes out on the new socket before its tube state is back: a put
@@ -715,13 +715,11 @@ class Tuber
 
       _replay("reserve-mode #{@reserve_mode}") if @reserve_mode && @reserve_mode.to_s != 'fifo'
 
-      @key_defaults.each do |name, commands|
-        commands.each do |command|
-          begin
-            _replay(command)
-          rescue UnexpectedResponse => ex
-            warn "tuber: #{ex.status} to #{command.inspect} on reconnect: #{name}'s settings weren't put back"
-          end
+      @key_defaults.each do |name, command|
+        begin
+          _replay(command)
+        rescue UnexpectedResponse => ex
+          warn "tuber: #{ex.status} to #{command.inspect} on reconnect: #{name}'s default wasn't put back"
         end
       end
     rescue *TIMEOUT_ERRORS => ex
@@ -729,11 +727,11 @@ class Tuber
       _raise_not_connected!(ex)
     end
 
-    # Takes back #transmit_default, if +name+'s defaults are still
-    # +commands+: +previous+ is put back, or with none the key is forgotten.
-    def _restore_default(name, commands, previous)
+    # Takes back #transmit_default, if +name+'s default is still +command+:
+    # +previous+ is put back, or with none the key is forgotten.
+    def _restore_default(name, command, previous)
       @mutex.synchronize do
-        next unless @key_defaults[name].equal?(commands)
+        next unless @key_defaults[name].equal?(command)
 
         previous ? @key_defaults[name] = previous : @key_defaults.delete(name)
       end

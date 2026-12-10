@@ -36,7 +36,7 @@ class Tuber
     end
 
     # The longest interval tuber takes, a day, in milliseconds.
-    MAX_INTERVAL = Cons::MAX_INTERVAL
+    MAX_INTERVAL = 86_400_000
 
     # Default of #set's if_interval:, for no check.
     UNCHECKED = Object.new.freeze
@@ -129,8 +129,7 @@ class Tuber
       raise ArgumentError, "a default can't clear an interval: give one" if interval.nil?
 
       key = Tube.key(:rate, key)
-      command = command(key, interval, nil)
-      result(client.connection.transmit_default("rate:#{key}", [command]).last)
+      result(client.connection.transmit_default("rate:#{key}", command(key, interval, nil)))
     end
 
     # A key's interval and jobs now.
@@ -181,15 +180,38 @@ class Tuber
     # @return [String]
     # @raise [ArgumentError]
     def command(key, interval, if_interval)
-      value = Cons.interval(:interval, interval)
-      if value == '0'
+      milliseconds = value(:interval, interval)
+      if milliseconds == '0'
         raise ArgumentError, "invalid interval: 0: give at least 1 millisecond, or nil to clear it. " \
                              "To pause, use Tube#pause or a con: key's limit of 0"
       end
 
-      line = "rate-set #{key} interval=#{value}"
-      line += " if-interval=#{Cons.interval(:if_interval, if_interval)}" unless if_interval.equal?(UNCHECKED)
+      line = "rate-set #{key} interval=#{milliseconds}"
+      line += " if-interval=#{value(:if_interval, if_interval)}" unless if_interval.equal?(UNCHECKED)
       line
+    end
+
+    # An interval in milliseconds: a whole number up to MAX_INTERVAL, or nil
+    # for `-`. An ActiveSupport::Duration is converted to milliseconds.
+    #
+    # @return [String]
+    # @raise [ArgumentError]
+    def value(name, interval)
+      return '-' if interval.nil?
+
+      # Only a Duration is in seconds. Not respond_to?(:in_milliseconds):
+      # ActiveSupport gives every Numeric that, so plain milliseconds would
+      # be multiplied by 1000.
+      duration = defined?(ActiveSupport::Duration) && interval.is_a?(ActiveSupport::Duration)
+      ms = duration ? interval.to_f * 1000 : interval
+      # A Float that is a whole number, give or take what * 1000 adds, as
+      # 0.007 * 1000 is 7.000000000000001.
+      ms = ms.round if ms.is_a?(Float) && ms.finite? && (ms - ms.round).abs < 1e-6
+      text = ms.to_s
+      return text if text.match?(/\A\d+\z/) && text.to_i <= MAX_INTERVAL
+
+      raise ArgumentError, "invalid #{name}: #{interval.inspect}: a whole number of milliseconds " \
+                           "up to #{MAX_INTERVAL} (a day), or nil"
     end
 
     # @return [Tuber::Rates::SetResult] What a rate-set's reply says

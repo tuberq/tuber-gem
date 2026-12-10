@@ -456,66 +456,45 @@ The second job won't be reserved until the first is deleted, released, or buried
 @tube.put "api-call-2", con: ["api", 3]
 ```
 
-#### Limits and intervals on the key (Tuber 0.22.0+)
+#### Limits on the key (Tuber 0.22.0+)
 
-`tuber.cons.set` gives a key settings in the server: a limit, which overrides
-every job's `[key, n]` at once, up or down, and an interval, the least time in
-milliseconds between starts of its jobs, across every tube and worker. To
-scrape a site that allows 2 requests a second, 4 at a time (on a Tuber after
-0.23.0, put the interval on a [rate key](#rate-keys-tuber-after-0230) instead:
-Tuber deprecates `con:` intervals there, and drops them by 1.0):
+`tuber.cons.set` gives a key a limit in the server, which overrides every job's
+`[key, n]` at once, up or down, across every tube and worker:
 
 ```ruby
-tuber.cons.set("shopify", limit: 4, interval: 500)
-# => #<struct Tuber::Cons::SetResult limit=4, interval=500, applied=true>
+tuber.cons.set("shopify", limit: 4)
+# => #<struct Tuber::Cons::SetResult limit=4, applied=true>
 @tube.put url, con: "shopify"
 ```
 
-While the key waits out its interval, `reserve` hands out other jobs, and a
-reserve that's waiting takes the key's next job the moment the interval ends.
-`limit: 0` pauses the key, leaving its running jobs to finish, and `nil` clears a
-setting. An `ActiveSupport::Duration` works as an interval: `interval: 2.seconds`
-is 2000.
+`limit: 0` pauses the key, leaving its running jobs to finish, and `nil` clears
+the limit. `if_limit:` makes it a compare-and-set against the limit in force: if
+that isn't the one given, nothing changes and `applied?` is false. `nil` there
+expects no limit set, and 0 a paused key.
 
-`if_limit:` and `if_interval:` make it a compare-and-set against the values in
-force, so a worker that's throttled can back off without ten workers each
-doubling the interval. A reserved job carries the values in force, so each
-worker sends the one it saw, and all but the first get `applied?` false. 0 is
-"no interval" there as everywhere, and `if_limit: 0` expects a paused key.
-`applied?` false with exactly the values you asked for means the key is where
-you wanted it, so a back-off can take it as done.
+`tuber.cons.stats("shopify")` shows the key's limit and whether it's set, and its
+running and ready jobs; `tuber.cons.list` lists the keys with a limit set.
 
-```ruby
-rescue TooManyRequests
-  seen = (job.reserve_stats || job.stats).concurrency_interval
-  slower = (seen * 2).clamp(1000, Tuber::Cons::MAX_INTERVAL)
-  tuber.cons.set("shopify", interval: slower, if_interval: seen)
-```
+To limit how often a key's jobs start, see [Rate Keys](#rate-keys-tuber-after-0230).
 
-`tuber.cons.stats("shopify")` shows the key's limit and whether it's set, its
-interval and how long until it lets another job start, and its running and ready
-jobs; `tuber.cons.list` lists the keys with settings.
-
-**Tuber 0.22.0 and 0.23.0 hold the settings in memory only**, so a restart
-clears them: limits go back to the jobs' `[key, n]`, and there's no interval.
-Later ones keep the limit, if they have a WAL, but not the interval. Register
-your app's values with `default` when it starts. The connection sends them now
-and on every reconnect, each one only if the key has no such setting, so they
-come back when tuber does, before the command that found it gone, and a value
-changed by hand stays:
+**Tuber 0.22.0 and 0.23.0 hold limits in memory only**, so a restart puts them
+back to the jobs' `[key, n]`. Later ones keep them, if they have a WAL (`-b`).
+For one that doesn't, register your app's limits with `default` when it starts.
+The connection sends them now and on every reconnect, each only if the key has
+none, so they come back when tuber does, before the command that found it gone,
+and a value changed by hand stays:
 
 ```ruby
-tuber.cons.default("shopify", limit: 4, interval: 500)
+tuber.cons.default("shopify", limit: 4)
 ```
 
-Give a key the same defaults in every process: after a restart, the first to
-reconnect sets them. Since a key keeps a setting it has, a changed `default`
-takes effect only once the key has none: change a key's settings with a plain
-`set`. A default refused on a reconnect is skipped with a warning on stderr.
+Since a key that has a limit keeps it, a changed `default` takes effect only once
+the key has none: change a key's limit with a plain `set`. A default refused on a
+reconnect is skipped with a warning on stderr.
 
 From Tuber 0.22.0 a job's `concurrency_limit`, in `reserve_stats` and `stats`,
 is its key's limit in force, not the `n` the job was put with. Tuber deprecates
-`[key, n]` in favour of the key's settings, and drops it at 1.0.
+`[key, n]` in favour of the key's limit, and drops it at 1.0.
 
 ### Rate Keys (Tuber after 0.23.0)
 
