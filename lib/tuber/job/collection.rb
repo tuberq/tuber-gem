@@ -151,14 +151,21 @@ class Tuber
             @current_job.delete unless @current_job.settled?
           rescue *processor[:retry_on]
             # A job the handler settled before raising is left as it left it.
-            # One still held has the stats it was reserved with, if the
-            # server sent them: only the holder can release it, or change its
-            # pri.
+            # One still held has its count of releases in the stats it was
+            # reserved with, if the server sent them: only the holder can
+            # release it. Its pri is left to Job#release, which asks for it
+            # if a duplicate put may have raised it; from stats-job, it's
+            # the pri now.
             unless @current_job.settled?
-              stats = @current_job.reserve_stats
-              stats = @current_job.stats unless stats && stats.releases && stats.pri
-              if stats.releases < processor[:max_retries]
-                @current_job.release(:pri => stats.pri, :delay => release_delay)
+              held = @current_job.reserve_stats
+              if held && !held.releases.nil?
+                releases, options = held.releases, {}
+              else
+                stats = @current_job.stats
+                releases, options = stats.releases, { :pri => stats.pri }
+              end
+              if releases < processor[:max_retries]
+                @current_job.release(options.merge(:delay => release_delay))
               end
             end
           end

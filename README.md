@@ -313,7 +313,10 @@ From Tuber 0.20.0, a reserved job comes with its stats, `job.reserve_stats`:
 the connection asks for them with `reserve-meta on` before its first reserve.
 `tube` and `ttr` come from them, and while you hold the job so do the pri and
 delay `release` and `bury` default to, so none of those asks the server with
-`stats-job`. They're as of the reserve: `job.stats`, `job.pri` and `job.delay`
+`stats-job`. The exception is the pri of a job put with an `idp:` key: a put
+with the same key while you hold it is a duplicate, and raises the job's pri
+if the put's is more urgent, so `release` and `bury` ask for it and keep the
+raise. They're as of the reserve: `job.stats`, `job.pri` and `job.delay`
 still ask, for the job as it is now. From beanstalkd or an older Tuber,
 `reserve_stats` is nil and each of those asks `stats-job`, as before. To go
 without them, send `reserve-meta off` yourself: the connection keeps that

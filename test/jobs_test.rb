@@ -276,6 +276,25 @@ describe Tuber::Jobs do
       assert_equal ['reserve', "bury #{id} 100"], commands_from_reserve(sent)
       assert_equal 1, @trips.stats.current_jobs_buried
     end
+
+    # Released for a retry at the pri it was reserved with, the job would
+    # lose the raise a duplicate put gave it while the handler ran.
+    it "should release a job for retry at the pri a duplicate put raised it to" do
+      other = Tuber.new(tuber_address)
+      @jobs.register('tube_trips', :retry_on => [Timeout::Error]) do |job|
+        @ids << job.id
+        other.tubes.find('tube_trips').put "trips keyed", :pri => 10, :idp => 'trips-key'
+        @jobs.stop!
+        raise Timeout::Error
+      end
+      @trips.put "trips keyed", :pri => 100, :idp => 'trips-key'
+      sent = record_commands
+      @jobs.process!(:release_delay => 0)
+      id = @ids.first
+      assert_equal ['reserve', "stats-job #{id}", "release #{id} 10 0"], commands_from_reserve(sent)
+    ensure
+      other&.close
+    end
   end # process! round trips with the job's stats
 
   describe "for process! with some of a job's stats" do

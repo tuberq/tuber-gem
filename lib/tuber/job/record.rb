@@ -85,10 +85,12 @@ class Tuber
     # @api public
     def release(options={})
       # The defaults cost a stats-job round trip: one, and only when needed,
-      # and none when the job came with its stats.
-      unless options.key?(:pri) && options.key?(:delay)
-        current = held_stats(:pri, :delay)
-        options = { :pri => current.pri, :delay => current.delay }.merge(options)
+      # and none when the job came with its stats and they can't have
+      # changed (see #held_stats).
+      missing = [:pri, :delay].reject { |name| options.key?(name) }
+      unless missing.empty?
+        current = held_stats(*missing)
+        options = missing.to_h { |name| [name, current[name]] }.merge(options)
       end
       with_reserved("release #{id} #{options[:pri]} #{options[:delay]}") do
         @reserved = false
@@ -275,9 +277,16 @@ class Tuber
     end
 
     # The job's stats for a release or bury of it: those it was reserved
-    # with while this object holds it, since only the holder can change its
-    # pri or delay, when they have every one of +names+. Otherwise a
+    # with while this object holds it, when they have every one of +names+
+    # and nothing but the holder can have changed them. Otherwise a
     # stats-job round trip.
+    #
+    # Only the holder can change a held job's delay. Its pri can also be
+    # raised by a put with the same idp: key, which tuber answers as a
+    # duplicate, raising the job's pri to the put's if that's more urgent,
+    # reserved or not. So a job with an idempotency key asks for its pri,
+    # and a release or bury that defaults it keeps the raise rather than
+    # undoing it.
     #
     # A holder whose ttr ran out may get values another worker has since
     # changed, but its release or bury fails anyway: the job isn't its own.
@@ -286,9 +295,10 @@ class Tuber
     # @return [Tuber::StatStruct]
     def held_stats(*names)
       held = @reserved && @reserve_stats
-      return held if held && names.all? { |name| !held[name].nil? }
+      return stats unless held && names.all? { |name| !held[name].nil? }
+      return stats if names.include?(:pri) && held[:idempotency_key]
 
-      stats
+      held
     end
 
   end # Job

@@ -262,6 +262,43 @@ describe Tuber::Job do
 
   end # job reserved with its stats
 
+  # A put with a held job's idp: key is a duplicate, and tuber raises the
+  # held job's pri to the put's if that's more urgent. The pri it was
+  # reserved with may be out of date, so a release or bury asks.
+  describe "for a job reserved with its stats and an idempotency key" do
+    before do
+      require_reserve_meta!
+      @tube.clear
+      @tube.put 'keyed', :pri => 100, :idp => 'held-key'
+      @job = @tube.reserve
+      @other = Tuber.new(tuber_address)
+    end
+
+    after { @other.close if @other }
+
+    it "should release with the pri a duplicate put raised it to" do
+      @other.tubes.find('tube').put 'keyed', :pri => 10, :idp => 'held-key'
+      sent = record_commands
+      @job.release
+      assert_equal ["stats-job #{@job.id}", "release #{@job.id} 10 0"], sent
+      assert_equal 10, @beanstalk.jobs.find(@job.id).stats.pri
+    end
+
+    it "should bury with the pri a duplicate put raised it to" do
+      @other.tubes.find('tube').put 'keyed', :pri => 10, :idp => 'held-key'
+      sent = record_commands
+      @job.bury
+      assert_equal ["stats-job #{@job.id}", "bury #{@job.id} 10"], sent
+      assert_equal 10, @beanstalk.jobs.find(@job.id).stats.pri
+    end
+
+    it "should release with a pri given and its delay, without asking" do
+      sent = record_commands
+      @job.release(:pri => 7)
+      assert_equal ["release #{@job.id} 7 0"], sent
+    end
+  end # job reserved with its stats and an idempotency key
+
   # A server that left a field out: tuber sends them all, but the gem asks
   # stats-job for one it didn't get, rather than send a command without it.
   describe "for a job reserved with some of its stats" do
