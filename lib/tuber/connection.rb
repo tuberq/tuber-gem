@@ -529,28 +529,29 @@ class Tuber
     end
 
     # Records a con: key's defaults, which every new socket sends from now on
-    # as +command+, a con-set with if- checks (see Tuber::Cons#default). A
-    # later default for the same key replaces the earlier one.
+    # as +commands+, each a con-set with an if- check (see
+    # Tuber::Cons#default). Later defaults for the same key replace the
+    # earlier ones.
     #
     # @param [String] key The con: key
-    # @param [String] command The con-set to send
-    # @return [String, nil] The con-set it replaced, if any
+    # @param [Array<String>] commands The con-sets to send
+    # @return [Array<String>, nil] The con-sets they replaced, if any
     # @api private
-    def add_con_default(key, command)
+    def add_con_default(key, commands)
       @mutex.synchronize do
         previous = @con_defaults[key]
-        @con_defaults[key] = command
+        @con_defaults[key] = commands
         previous
       end
     end
 
-    # Takes back #add_con_default, if +key+'s default is still +command+:
+    # Takes back #add_con_default, if +key+'s defaults are still +commands+:
     # +previous+ is put back, or with none the key is forgotten.
     #
     # @api private
-    def remove_con_default(key, command, previous = nil)
+    def remove_con_default(key, commands, previous = nil)
       @mutex.synchronize do
-        next unless @con_defaults[key] == command
+        next unless @con_defaults[key] == commands
 
         previous ? @con_defaults[key] = previous : @con_defaults.delete(key)
       end
@@ -676,9 +677,9 @@ class Tuber
     # would hear of that.
     #
     # Last come the con: keys' defaults (see Tuber::Cons#default), each a
-    # con-set that changes nothing if the key has any of the settings it
-    # gives: a tuber that restarted lost them, and this puts them back. An
-    # answer of CON_CHANGED means the key had them already. One refused, as
+    # con-set of one setting that changes nothing if the key has it: a tuber
+    # that restarted lost them, or some of them, and this puts them back. An
+    # answer of CON_CHANGED means the key had it already. One refused, as
     # by a server rolled back to a tuber without con-set, is skipped with a
     # warning and the rest are sent: raised from here, the refusal would
     # stand in for the error that made the connection reconnect, so a put
@@ -708,11 +709,13 @@ class Tuber
 
       _replay("reserve-mode #{@reserve_mode}") if @reserve_mode && @reserve_mode.to_s != 'fifo'
 
-      @con_defaults.each do |key, command|
-        begin
-          _replay(command)
-        rescue UnexpectedResponse => ex
-          warn "tuber: #{ex.status} to #{command.inspect} on reconnect: con: key #{key}'s settings weren't put back"
+      @con_defaults.each do |key, commands|
+        commands.each do |command|
+          begin
+            _replay(command)
+          rescue UnexpectedResponse => ex
+            warn "tuber: #{ex.status} to #{command.inspect} on reconnect: con: key #{key}'s settings weren't put back"
+          end
         end
       end
     rescue *TIMEOUT_ERRORS => ex

@@ -111,8 +111,10 @@ describe Tuber::Cons do
       end
     end
 
-    it "sends a default with an if- check for each setting it gives" do
-      expect_con_set("con-set #{@key} limit=4 interval=500 if-limit=- if-interval=-")
+    it "sends a default as a con-set with an if- check for each setting it gives" do
+      # One for both would set neither where the server kept one of them.
+      expect_con_set("con-set #{@key} limit=4 if-limit=-")
+      expect_con_set("con-set #{@key} interval=500 if-interval=-")
       @cons.default(@key, limit: 4, interval: 500)
       expect_con_set("con-set #{@key} interval=2000 if-interval=-")
       @cons.default(@key, interval: 2000)
@@ -139,7 +141,7 @@ describe Tuber::Cons do
         .raises(Tuber::UnexpectedResponse.from_status('OUT_OF_MEMORY', refused))
 
       assert_raises(Tuber::OutOfMemoryError) { @cons.default(@key, interval: 500) }
-      assert_equal({ @key => "con-set #{@key} limit=4 if-limit=-" }, @client.connection.instance_variable_get(:@con_defaults))
+      assert_equal({ @key => ["con-set #{@key} limit=4 if-limit=-"] }, @client.connection.instance_variable_get(:@con_defaults))
     end
 
     it "keeps a default when another command is refused first" do
@@ -148,7 +150,7 @@ describe Tuber::Cons do
         .raises(Tuber::UnexpectedResponse.from_status('BAD_FORMAT', 'watch jobs 2'))
 
       assert_raises(Tuber::BadFormatError) { @cons.default(@key, limit: 4) }
-      assert_equal({ @key => "con-set #{@key} limit=4 if-limit=-" }, @client.connection.instance_variable_get(:@con_defaults))
+      assert_equal({ @key => ["con-set #{@key} limit=4 if-limit=-"] }, @client.connection.instance_variable_get(:@con_defaults))
     end
 
     it "refuses, sending nothing, a set with nothing to set" do
@@ -289,6 +291,26 @@ describe Tuber::Cons do
       @beanstalk.connection.reconnect!
       stats = @other.cons.stats(@key)
       assert_equal [4, true, 500], [stats.limit, stats.limit_set, stats.interval]
+    end
+
+    it "puts back the interval when the server kept the limit, and the other way round" do
+      # A tuber after 0.23.0 with a WAL keeps a limit over a restart, and not
+      # an interval. With one check for both, the limit it kept stopped the
+      # interval going back, and the key's jobs ran with none.
+      @cons.default(@key, limit: 4, interval: 500)
+      { interval: nil, limit: nil }.each do |setting, cleared|
+        @other.cons.set(@key, setting => cleared)
+
+        @beanstalk.connection.reconnect!
+        stats = @other.cons.stats(@key)
+        assert_equal [4, true, 500], [stats.limit, stats.limit_set, stats.interval], "after clearing #{setting}"
+      end
+    end
+
+    it "sets the one the key hasn't got, and isn't applied as a whole" do
+      @cons.set(@key, limit: 4)
+
+      assert_equal [4, 500, false], @cons.default(@key, limit: 8, interval: 500).to_a
     end
 
     it "puts them back before the command that found the connection gone" do

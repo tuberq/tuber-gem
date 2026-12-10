@@ -13,8 +13,9 @@ class Tuber
   # another job, and a reserve that's waiting takes the key's next job the
   # moment the interval ends.
   #
-  # Tuber 0.22.0 holds the settings in memory only: a restart, or a replica's
-  # promotion, clears them. #default registers an app's values with the
+  # Tuber 0.22.0 and 0.23.0 hold the settings in memory only: a restart, or a
+  # replica's promotion, clears them. Later ones keep the limit, with a WAL,
+  # and not the interval. #default registers an app's values with the
   # connection, which sends them "only if not set" now and on every
   # reconnect, so they come back when tuber does, without undoing values
   # changed by hand.
@@ -105,29 +106,25 @@ class Tuber
         raise ArgumentError, "con-set needs limit: or interval: (nil clears one)"
       end
 
-      _, command = command(key, limit, interval, if_limit, if_interval)
-      result(client.connection.transmit(command))
+      result(client.connection.transmit(command(Tube.key(:con, key), limit, interval, if_limit, if_interval)))
     end
 
     # Registers +key+'s settings with the connection, which sends them now
-    # and again on every new socket: a #set with +if_limit: nil+ for a limit
-    # and +if_interval: nil+ for an interval. The checks are all or nothing,
-    # so it changes nothing if the key has any of the settings it gives. A
+    # and again on every new socket: a #set with +if_limit: nil+ for a limit,
+    # and another with +if_interval: nil+ for an interval. Each sets its own
+    # if the key has none, whatever the other does: a tuber with a WAL after
+    # 0.23.0 keeps a key's limit over a restart, and not its interval. A
     # tuber that restarts drops every connection, so the reconnect puts back
     # what the restart cleared, before the command that found the connection
     # gone. A value changed by hand stays.
     #
     # Give a key the same defaults in every process. After a restart the
-    # first to reconnect sets them, and one that gives only a limit leaves
-    # the key with a limit set, so another's interval for it is refused.
+    # first to reconnect sets them.
     #
-    # Since a key that has settings keeps them, changing the values given
-    # here changes nothing until the key has none: change a key's settings
-    # with #set. A later default for the same key replaces this one on later
+    # Since a key keeps a setting it has, changing the value given here
+    # changes nothing until the key has none: change a key's settings with
+    # #set. A later default for the same key replaces this one on later
     # reconnects.
-    #
-    # On a tuber that keeps settings across restarts, the re-sends find them
-    # set and change nothing.
     #
     # A server that refuses the con-set raises, and the default is
     # forgotten, the one it replaced kept. Refused on a reconnect, as by a
@@ -140,8 +137,9 @@ class Tuber
     #   start none
     # @param [Integer, ActiveSupport::Duration] interval Least time between
     #   the starts of the key's jobs, in milliseconds, from 1 to a day
-    # @return [Tuber::Cons::SetResult] As for #set: +applied?+ false when the
-    #   key had settings already
+    # @return [Tuber::Cons::SetResult] The limit and interval now in force,
+    #   with +applied?+ false when the key already had one of the settings
+    #   given
     # @raise [ArgumentError] Neither +limit:+ nor +interval:+, a nil one or an
     #   interval of 0 (a default can't clear a setting), or a value tuber
     #   would refuse. Nothing is sent or registered.
@@ -158,18 +156,24 @@ class Tuber
         raise ArgumentError, "a default can't clear a setting: give limit: and interval: values, or leave one out"
       end
 
-      key, command = command(key, limit, interval,
-                             limit.equal?(KEEP) ? KEEP : nil, interval.equal?(KEEP) ? KEEP : nil)
+      key = Tube.key(:con, key)
+      # One each, not one for both: an if- check that fails stops the whole
+      # con-set, so a limit the server kept would stop the interval.
+      commands = []
+      commands << command(key, limit, KEEP, nil, KEEP) unless limit.equal?(KEEP)
+      commands << command(key, KEEP, interval, KEEP, nil) unless interval.equal?(KEEP)
+
       connection = client.connection
-      previous = connection.add_con_default(key, command)
+      previous = connection.add_con_default(key, commands)
       begin
-        result(connection.transmit(command))
+        results = commands.map { |command| result(connection.transmit(command)) }
       rescue Tuber::UnexpectedResponse => ex
-        # Only a refusal of this con-set: the transmit can first heal the
+        # Only a refusal of one of these: the transmit can first heal the
         # socket, and a refusal of that replay is another command's.
-        connection.remove_con_default(key, command, previous) if ex.cmd == command
+        connection.remove_con_default(key, commands, previous) if commands.include?(ex.cmd)
         raise
       end
+      SetResult.new(results.last.limit, results.last.interval, results.all?(&:applied?))
     end
 
     # A key's settings and jobs now.
@@ -218,18 +222,17 @@ class Tuber
 
     private
 
-    # The con-set for a #set or #default, checked.
+    # The con-set for a #set or #default of +key+, its values checked.
     #
-    # @return [Array(String, String)] The key, and the command
+    # @return [String]
     # @raise [ArgumentError]
     def command(key, limit, interval, if_limit, if_interval)
-      key = Tube.key(:con, key)
       fields = []
       fields << "limit=#{Cons.limit(:limit, limit)}" unless limit.equal?(KEEP)
       fields << "interval=#{Cons.interval(:interval, interval)}" unless interval.equal?(KEEP)
       fields << "if-limit=#{Cons.limit(:if_limit, if_limit)}" unless if_limit.equal?(KEEP)
       fields << "if-interval=#{Cons.interval(:if_interval, if_interval)}" unless if_interval.equal?(KEEP)
-      [key, "con-set #{key} #{fields.join(' ')}"]
+      "con-set #{key} #{fields.join(' ')}"
     end
 
     # @return [Tuber::Cons::SetResult] What a con-set's reply says
