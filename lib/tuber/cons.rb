@@ -185,7 +185,8 @@ class Tuber
     # @return [Tuber::StatStruct, nil] nil for a key with no settings and no
     #   ready or reserved jobs
     # @raise [ArgumentError] +key+ isn't a key tuber would take
-    # @raise [Tuber::UnknownCommandError] The server has no stats-con
+    # @raise [Tuber::UnknownCommandError] The server is a tuber older than
+    #   0.22.0. From beanstalkd it's Tuber::BadFormatError.
     # @example
     #   stats = tuber.cons.stats("shopify")
     #   stats.limit          # => 4

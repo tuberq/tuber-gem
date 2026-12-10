@@ -382,7 +382,9 @@ describe Tuber::Cons do
     it "raises UnknownCommandError" do
       skip "the server has con-set" if tuber_cons?
       assert_raises(Tuber::UnknownCommandError) { @cons.set(@key, limit: 1) }
-      assert_raises(Tuber::UnknownCommandError) { @cons.stats(@key) }
+      # beanstalkd reads stats-con as its own stats, with something after it.
+      refusal = tuber_server? ? Tuber::UnknownCommandError : Tuber::BadFormatError
+      assert_raises(refusal) { @cons.stats(@key) }
       assert_raises(Tuber::UnknownCommandError) { @cons.list }
 
       assert_raises(Tuber::UnknownCommandError) { @cons.default(@key, limit: 1) }
