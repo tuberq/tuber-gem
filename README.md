@@ -322,7 +322,7 @@ puts job.body
 puts job.tube
 puts job.stats.state  # => 'reserved'
 puts job.reserve_stats.releases  # => 2, as of the reserve (Tuber 0.20.0+)
-puts job.reserve_stats.time_ready  # => 4, the seconds it waited for a worker (Tuber 0.25.0+)
+puts job.reserve_stats.time_ready  # => 4, the seconds it was ready before that (Tuber 0.25.0+)
 
 job.touch    # extend ttr
 job.delete   # success
@@ -754,8 +754,8 @@ covers spec syntax, daylight saving, catch-up and monitoring.
 
 #### How long jobs wait and run (Tuber 0.25.0+)
 
-A tube's stats have how long its jobs waited for a worker (`time_ready_*`), were
-held by one (`time_reserved_*`), and took from put to delete (`time_total_*`).
+A tube's stats have how long its jobs waited to start (`time_ready_*`), were held
+by a worker (`time_reserved_*`), and took from put to delete (`time_total_*`).
 Each has a `mean`, `p50`, `p95`, `p99`, `sum`, `samples` and `within`, in seconds:
 
 ```ruby
@@ -774,11 +774,27 @@ stats.time_ready_within[30].fdiv(stats.time_ready_samples)  # => 0.94
 stats.time_reserved_groups  # => { 0.035 => 0.689, 5.82 => 0.311 }
 ```
 
-The `within` counts, `sum` and `samples` are since the server started, and the
-rest are of recent jobs. All of them are nil from an older Tuber or beanstalkd.
+The `within` counts, `sum` and `samples` are since the tube was created, and the
+rest are of recent jobs. Tuber drops a tube, stats and all, once it has no jobs
+and no connection is using or watching it, so they can start again from 0. All
+of them are nil from an older Tuber or beanstalkd.
+
+Jobs wait because no worker is free, or because a `con:` or `rate:` key or a
+pause is holding them back, and more workers help only with the first.
+`time_short_of_workers` (Tuber after 0.25.0) tells you which:
+
+```ruby
+# The seconds the tube has had a job that could start, and no worker free to take it.
+stats.time_short_of_workers  # => 84.1
+```
+
+It's a running total, so compare it with a reading from a few minutes before. If
+jobs are waiting and it's growing, more workers would start them sooner. If it
+isn't growing, they're being held back.
+
 Tuber's [statistics reference](https://github.com/tuberq/tuber/blob/main/docs/statistics.md#times)
-has the details. They replace `processing_time_*` and `queue_time_*`, which go
-at Tuber 1.0.
+has the details. All these replace `processing_time_*` and `queue_time_*`, which
+go at Tuber 1.0.
 
 ### Capacity (Tuber only)
 

@@ -236,7 +236,7 @@ describe Tuber::Job do
       assert_equal 0, @job.reserve_stats.releases
     end
 
-    it "should have how long it waited for a worker, from a server that sends it" do
+    it "should have how long it was ready, from a server that sends it" do
       require_tube_times!
       assert_equal 0, @job.reserve_stats.time_ready
     end

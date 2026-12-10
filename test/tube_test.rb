@@ -285,8 +285,8 @@ describe Tuber::Tube do
   describe "for #stats of how long jobs wait and run" do
     before do
       require_tube_times!
-      # Its own tube each time: the counts are of every job since the server
-      # started.
+      # Its own tube each time: the counts are of every job since the tube
+      # was created.
       @tube = @beanstalk.tubes.find("times_test_#{Process.pid}_#{rand(1_000_000)}")
     end
 

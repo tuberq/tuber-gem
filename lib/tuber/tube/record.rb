@@ -277,9 +277,9 @@ class Tuber
 
     # Returns related stats for this tube.
     #
-    # From Tuber 0.25.0 they have how long its jobs wait for a worker
-    # (+time_ready_*+), are held by one (+time_reserved_*+) and take from put
-    # to delete (+time_total_*+), in seconds. Some of those are Hashes:
+    # From Tuber 0.25.0 they have how long its jobs wait to start
+    # (+time_ready_*+), are held by a worker (+time_reserved_*+) and take from
+    # put to delete (+time_total_*+), in seconds. Some of those are Hashes:
     # +time_ready_within+, and the same of the other two, counts the jobs that
     # took up to each time; +time_reserved_groups+ has the typical time of
     # each kind of job and its share of them; and +time_reserved_recent+
