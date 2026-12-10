@@ -556,6 +556,24 @@ As with `cons.default`, a key keeps an interval it has, so change one with `set`
 An older Tuber refuses a put with `rate:`, raising `Tuber::BadFormatError`, so
 upgrade the server before the apps that use it.
 
+#### Moving from `con:` intervals
+
+Before 0.17, `tuber.cons` set intervals too, for a `con:` key. Its `interval:` and
+`if_interval:` now raise `ArgumentError`. To move an app to `rate:`:
+
+1. Upgrade Tuber.
+2. In one deploy, update the gem, add `rate:` to the puts that had a paced `con:`
+   key, and set the interval with `tuber.rates`.
+3. When nothing runs the older gem, and the jobs put before the deploy are done,
+   clear the old interval. Restarting Tuber clears them all, or for one key:
+
+```ruby
+tuber.connection.transmit("con-set shopify interval=-")
+```
+
+Until step 3 the server still applies the old interval. That paces the jobs put
+without `rate:`, but it also holds back the new ones, if it's the longer.
+
 ### Weighted Tubes (Tuber only)
 
 By default, `reserve` picks the highest-priority job across all watched tubes. Switch to weighted mode to select tubes randomly in proportion to their weight:
