@@ -322,6 +322,7 @@ puts job.body
 puts job.tube
 puts job.stats.state  # => 'reserved'
 puts job.reserve_stats.releases  # => 2, as of the reserve (Tuber 0.20.0+)
+puts job.reserve_stats.time_ready  # => 4, the seconds it waited for a worker (Tuber 0.25.0+)
 
 job.touch    # extend ttr
 job.delete   # success
@@ -750,6 +751,34 @@ covers spec syntax, daylight saving, catch-up and monitoring.
 @tuber.tubes['some-tube'].stats         # tube stats
 @tuber.jobs[some_job_id].stats          # job stats
 ```
+
+#### How long jobs wait and run (Tuber 0.25.0+)
+
+A tube's stats have how long its jobs waited for a worker (`time_ready_*`), were
+held by one (`time_reserved_*`), and took from put to delete (`time_total_*`).
+Each has a `mean`, `p50`, `p95`, `p99`, `sum`, `samples` and `within`, in seconds:
+
+```ruby
+stats = @tuber.tubes['some-tube'].stats
+
+stats.longest_time_ready  # => 12, how long the longest-waiting job has waited: alert on this
+stats.time_ready_p95      # => 1.835008
+stats.time_reserved_mean  # => 2.402161
+
+# The share of jobs that started within 30 seconds. `within` counts the jobs that
+# took up to each of 16 times, from 0.001 to 86400.
+stats.time_ready_within[30].fdiv(stats.time_ready_samples)  # => 0.94
+
+# The kinds of job in the tube, by how long they run: 68.9% take about 35 ms,
+# and 31.1% about 5.8 seconds.
+stats.time_reserved_groups  # => { 0.035 => 0.689, 5.82 => 0.311 }
+```
+
+The `within` counts, `sum` and `samples` are since the server started, and the
+rest are of recent jobs. All of them are nil from an older Tuber or beanstalkd.
+Tuber's [statistics reference](https://github.com/tuberq/tuber/blob/main/docs/statistics.md#times)
+has the details. They replace `processing_time_*` and `queue_time_*`, which go
+at Tuber 1.0.
 
 ### Capacity (Tuber only)
 

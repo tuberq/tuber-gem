@@ -277,9 +277,20 @@ class Tuber
 
     # Returns related stats for this tube.
     #
+    # From Tuber 0.25.0 they have how long its jobs wait for a worker
+    # (+time_ready_*+), are held by one (+time_reserved_*+) and take from put
+    # to delete (+time_total_*+), in seconds. Some of those are Hashes:
+    # +time_ready_within+, and the same of the other two, counts the jobs that
+    # took up to each time; +time_reserved_groups+ has the typical time of
+    # each kind of job and its share of them; and +time_reserved_recent+
+    # counts the recent times. An older server sends none, so each is nil.
+    #
     # @return [Tuber::StatStruct] Struct of tube related values
     # @example
-    #  @tube.stats.current_jobs_delayed # => 24
+    #  @tube.stats.current_jobs_delayed  # => 24
+    #  @tube.stats.time_ready_p95        # => 1.835008
+    #  @tube.stats.time_ready_within[30] # => 940, of time_ready_samples
+    #  @tube.stats.time_reserved_groups  # => { 0.035 => 0.689, 5.82 => 0.311 }
     #
     # @api public
     def stats

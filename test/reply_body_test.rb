@@ -214,6 +214,41 @@ describe Tuber::ReplyBody do
       assert_equal 0.25, stats['bury-rate']
       assert_equal 12.0, stats['processing-time-ewma']
     end
+
+    # tuber 0.25.0's histograms, which aren't scalars as all the rest are.
+    it "reads a map of numbers as a Hash, its keys as they're sent" do
+      stats = parse("stats-tube t", <<~BODY)
+        ---
+        name: "t"
+        time-ready-samples: 40
+        time-ready-within: {0.001: 2, 0.5: 9, 30: 38, 86400: 40}
+        time-reserved-groups: {0.035: 0.689, 12: 0.311}
+        time-reserved-recent: {0.024576: 0}
+      BODY
+
+      assert_equal({ 0.001 => 2, 0.5 => 9, 30 => 38, 86400 => 40 }, stats['time-ready-within'])
+      assert_equal 38, stats['time-ready-within'][30]
+      assert_equal 9, stats['time-ready-within'][0.5]
+      assert_equal({ 0.035 => 0.689, 12 => 0.311 }, stats['time-reserved-groups'])
+      assert_equal({ 0.024576 => 0 }, stats['time-reserved-recent'])
+      assert_equal 40, stats['time-ready-samples']
+    end
+
+    it "keeps a map in the order it's sent" do
+      stats = parse("stats-tube t", "---\ntime-ready-within: {0.001: 0, 1: 1, 0.5: 2}\n")
+      assert_equal [0.001, 1, 0.5], stats['time-ready-within'].keys
+    end
+
+    it "reads a map with nothing in it as {}" do
+      assert_equal({}, parse("stats-tube t", "---\ntime-reserved-groups: {}\n")['time-reserved-groups'])
+    end
+
+    it "keeps anything else in braces as text" do
+      ["{", "{0.5}", "{ready: 1}", "{1: 2, 3}", "{1: {2: 3}}", "{1: 2} and on"].each do |text|
+        assert_equal text, parse("stats-tube t", "---\nfuture: #{text}\n")['future']
+      end
+      assert_equal "{1: 2}", parse("stats-tube t", "---\nfuture: \"{1: 2}\"\n")['future']
+    end
   end
 
   describe "for stats-rate and list-rates" do

@@ -140,6 +140,21 @@ class MiniTest::Unit::TestCase
     skip "requires a Tuber server with list-groups and stats-idp" unless $tuber_list_groups
   end
 
+  # Skips the current test unless stats-tube has histograms of how long jobs
+  # wait and run, as Tuber's does from 0.25.0.
+  def require_tube_times!
+    require_tuber!
+    if $tuber_tube_times.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        $tuber_tube_times = client.tubes.find('default').stats.keys.include?('time_ready_within')
+      ensure
+        client.close
+      end
+    end
+    skip "requires a Tuber server with tube times" unless $tuber_tube_times
+  end
+
   # Skips the current test unless the server takes put-batch, which it says
   # by reporting max-put-batch in stats (tuberq/tuber#5). Until
   # ghcr.io/tuberq/tuber:latest has it, these run only locally, against a

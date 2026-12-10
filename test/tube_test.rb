@@ -282,6 +282,43 @@ describe Tuber::Tube do
     end
   end # stats
 
+  describe "for #stats of how long jobs wait and run" do
+    before do
+      require_tube_times!
+      # Its own tube each time: the counts are of every job since the server
+      # started.
+      @tube = @beanstalk.tubes.find("times_test_#{Process.pid}_#{rand(1_000_000)}")
+    end
+
+    it "should count the jobs that started or finished within each time" do
+      @tube.put "quick"
+      @tube.reserve.delete
+      # Keeps the tube, as Tuber drops one with no jobs or watchers.
+      @tube.put "next"
+      stats = @tube.stats
+
+      assert_equal 1, stats.time_ready_samples
+      %w[time_ready_within time_reserved_within time_total_within].each do |name|
+        assert_equal 1, stats[name][30], name
+        assert_equal 1, stats[name][86400], name
+        assert_includes stats[name].keys, 0.5, name
+      end
+      assert_kind_of Float, stats.time_ready_p95
+    end
+
+    it "should have the groups the run times fall into, and their shares" do
+      @tube.put "nothing has run"
+      assert_equal({}, @tube.stats.time_reserved_groups)
+
+      @tube.reserve.delete
+      @tube.put "next"
+      groups = @tube.stats.time_reserved_groups
+      assert_equal [1], groups.values
+      assert_kind_of Numeric, groups.keys.first
+      assert_equal 1, @tube.stats.time_reserved_recent.values.inject(:+)
+    end
+  end # stats of how long jobs wait and run
+
   describe "for #stats_idp" do
     before do
       require_list_groups!

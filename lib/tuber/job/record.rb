@@ -20,6 +20,9 @@ class Tuber
     # 0.20.0 and later sends them once the connection has asked, which it
     # does before its first reserve. Use #stats for the job's stats now.
     #
+    # Its +time_ready+, from Tuber 0.25.0, is how many seconds the job waited
+    # for a worker. In #stats that's 0 for a job that's reserved.
+    #
     # #tube and #ttr return them, since a job keeps both for life, and while
     # this object holds the job #release and #bury take their defaults from
     # them, since only the holder can change a job's pri or delay. None of
@@ -31,6 +34,7 @@ class Tuber
     # @example
     #   job = @tuber.tubes.reserve
     #   job.reserve_stats.releases # => 2
+    #   job.reserve_stats.time_ready # => 4, the seconds it waited
     #   job.reserve_stats.group    # => "import", nil if put without one
     #
     # @api public
