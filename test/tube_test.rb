@@ -270,6 +270,67 @@ describe Tuber::Tube do
     end
   end # stats
 
+  describe "for #stats_idp" do
+    before do
+      require_list_groups!
+      @tube = @beanstalk.tubes.find('stats_idp_test')
+      @key = "idp-#{Process.pid}-#{rand(1_000_000)}"
+    end
+
+    it "should be nil for a key that names no job" do
+      assert_nil @tube.stats_idp(@key)
+      assert_nil @beanstalk.tubes.find('stats_idp_no_such_tube').stats_idp(@key)
+    end
+
+    it "should show a queued job, and nil once it's deleted" do
+      id = @tube.put("job", idp: @key)[:id]
+
+      stats = @tube.stats_idp(@key)
+      assert_equal id.to_i, stats.id
+      assert_equal 'ready', stats.state
+      assert_equal 0, stats.cooldown_left
+      assert_equal 'stats_idp_test', stats.tube
+      assert_equal @key, stats.key
+
+      @beanstalk.jobs.find(id).delete
+      assert_nil @tube.stats_idp(@key)
+    end
+
+    it "should show the time left on a key in cooldown" do
+      id = @tube.put("job", idp: [@key, 60])[:id]
+      @beanstalk.jobs.find(id).delete
+
+      stats = @tube.stats_idp(@key)
+      assert_equal id.to_i, stats.id
+      assert_equal 'deleted', stats.state
+      assert_includes 55..60, stats.cooldown_left
+    end
+
+    it "should look only in its own tube" do
+      id = @tube.put("job", idp: @key)[:id]
+      other = @beanstalk.tubes.find('stats_idp_other')
+      other.put("job")
+
+      assert_nil other.stats_idp(@key)
+    ensure
+      @beanstalk.jobs.find(id)&.delete if id
+    end
+
+    it "should keep a key that looks like a number as text" do
+      id = @tube.put("job", idp: "20261210")[:id]
+      assert_equal "20261210", @tube.stats_idp("20261210").key
+    ensure
+      @beanstalk.jobs.find(id)&.delete if id
+    end
+
+    it "should refuse a key tuber wouldn't take, sending nothing" do
+      assert_sends_nothing do
+        assert_raises(ArgumentError) { @tube.stats_idp("two words") }
+        assert_raises(ArgumentError) { @tube.stats_idp(["key", 60]) }
+      end
+    end
+  end # stats_idp
+
   describe "for #kick" do
     before do
       @time, @time2 = 2.times.map { Time.now.to_i }

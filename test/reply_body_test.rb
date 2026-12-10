@@ -214,6 +214,18 @@ describe Tuber::ReplyBody do
     end
   end
 
+  describe "for stats-idp and list-groups" do
+    it "keeps a tube, key or group named with digits as text" do
+      stats = parse("stats-idp 2026 12345", "---\ntube: \"2026\"\nkey: \"12345\"\nid: 7\nstate: deleted\ncooldown-left: 60\n")
+      assert_equal({ "tube" => "2026", "key" => "12345", "id" => 7, "state" => "deleted", "cooldown-left" => 60 }, stats)
+      assert_equal %w[12345 import], parse("list-groups", "---\n- 12345\n- import\n")
+    end
+
+    it "reads no groups as []" do
+      assert_equal [], parse("list-groups", "---\n")
+    end
+  end
+
   describe "for stats-con and list-cons" do
     it "keeps a key named with digits as text" do
       stats = parse("stats-con 12345", "---\nkey: \"12345\"\nlimit: 4\nlimit-set: true\ninterval: 500\n")

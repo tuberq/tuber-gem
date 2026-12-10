@@ -269,6 +269,37 @@ class Tuber
       StatStruct.from_hash(res[:body])
     end
 
+    # What an `idp:` key names in this tube, without putting a job to find
+    # out: the job a put with the key would be a duplicate of. Tuber 0.23.0
+    # and later.
+    #
+    # Its fields: +id+, the job's id; +state+, "ready", "reserved", "delayed"
+    # or "buried", or "deleted" for a key in cooldown, whose job is gone;
+    # +cooldown_left+, the seconds until the cooldown ends, 0 unless it's
+    # deleted; and +tube+ and +key+, as asked for.
+    #
+    # The answer can be out of date by the time a put follows it. To queue a
+    # job unless one is queued, just put it with the key.
+    #
+    # @param [String] key The `idp:` key, as given to #put's +idp:+, without a TTL
+    # @return [Tuber::StatStruct, nil] nil when the key names no job here, so
+    #   a put with it would queue a new one
+    # @raise [ArgumentError] +key+ isn't a key tuber would take
+    # @raise [Tuber::UnknownCommandError] The server is a tuber older than
+    #   0.23.0. From beanstalkd it's Tuber::BadFormatError.
+    # @example
+    #   @tube.put "cover 9", idp: ["cover-9", 60]
+    #   @tube.stats_idp("cover-9").state # => "ready"
+    #   # once the job is deleted:
+    #   @tube.stats_idp("cover-9").cooldown_left # => 60
+    #
+    # @api public
+    def stats_idp(key)
+      StatStruct.from_hash(transmit("stats-idp #{name} #{Tube.key(:idp, key)}")[:body])
+    rescue Tuber::NotFoundError
+      nil
+    end
+
     # Pause the execution of this tube for specified `delay`.
     #
     # @param [Integer] delay Number of seconds to delay tube execution

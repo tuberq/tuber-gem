@@ -2,9 +2,9 @@
 
 class Tuber
   # Reads the body of an OK reply. Every one the server sends is flat YAML:
-  # `key: value` lines (stats, stats-job, stats-tube, stats-group,
-  # stats-con) or `- item` lines (list-tubes, list-tubes-watched, list-cons),
-  # after a `---` line. Also reads the `key=value` words tuber puts on a
+  # `key: value` lines (stats, stats-job, stats-tube, stats-group, stats-con,
+  # stats-idp) or `- item` lines (list-tubes, list-tubes-watched, list-cons,
+  # list-groups), after a `---` line. Also reads the `key=value` words tuber puts on a
   # RESERVED line (see .reserve_fields) and a con-set reply (see .words).
   #
   # A YAML loader guesses each bare value's type, so a key `12345` came back
@@ -25,6 +25,7 @@ class Tuber
       'stats-tube' => %w[name].freeze,
       'stats-group' => %w[name].freeze,
       'stats-con' => %w[key].freeze,
+      'stats-idp' => %w[tube key state].freeze,
     }.freeze
 
     INTEGER = /\A-?\d+\z/

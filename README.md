@@ -382,6 +382,17 @@ Here `transform` waits for the extract group to finish, then becomes part of the
 
 Buried jobs block group completion — kick them to let the group finish. Group names are global and can span multiple tubes.
 
+To find why an after-job isn't running, list the unfinished groups (Tuber 0.23.0+) and look for one with jobs waiting on it:
+
+```ruby
+@tuber.tubes.list_groups
+# => ["import", "transform"]
+
+stats = @tuber.tubes.stats_group("import")
+stats.waiting_jobs  # => 1, after-jobs held until the group finishes
+stats.buried        # => 1, what's holding it up
+```
+
 ### Unique Jobs / Idempotency (Tuber only)
 
 Prevent duplicate jobs with the `idp:` (idempotency key) option. If a job with the same key already exists in the tube, the original job's id is returned, with its state, instead of creating a duplicate:
@@ -400,6 +411,14 @@ Add a cooldown TTL to keep deduplicating for N seconds after deletion — useful
 
 ```ruby
 @tube.put "send-report", idp: ["daily-report", 300]
+```
+
+To see what a key names without putting a job, ask for its stats (Tuber 0.23.0+):
+
+```ruby
+@tube.stats_idp("daily-report").state          # => "ready"
+@tube.stats_idp("daily-report").cooldown_left  # => 280, once the job is deleted and its state is "deleted"
+@tube.stats_idp("never-put")                   # => nil: a put with this key would queue a new job
 ```
 
 ### Concurrency Keys (Tuber only)

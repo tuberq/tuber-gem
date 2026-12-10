@@ -365,4 +365,42 @@ describe Tuber::Tubes do
       assert_raises(Tuber::NotFoundError) { @beanstalk.tubes.stats_group("nonexistent_group_xyz") }
     end
   end # stats_group
+
+  describe "for #list_groups" do
+    before do
+      require_list_groups!
+      @beanstalk = Tuber.new(tuber_address)
+      @tube = @beanstalk.tubes.find 'list_groups_tube'
+      @group_name = "list_group_#{Process.pid}_#{rand(1_000_000)}"
+    end
+
+    it "should list a group until its last job is deleted" do
+      refute_includes @beanstalk.tubes.list_groups, @group_name
+
+      jobs = Array.new(2) { @beanstalk.jobs.find(@tube.put("group job", grp: @group_name)[:id]) }
+      assert_includes @beanstalk.tubes.list_groups, @group_name
+
+      jobs[0].delete
+      assert_includes @beanstalk.tubes.list_groups, @group_name
+      jobs[1].delete
+      refute_includes @beanstalk.tubes.list_groups, @group_name
+    end
+
+    it "should list a group by the jobs waiting on it" do
+      first = @beanstalk.jobs.find(@tube.put("first", grp: @group_name)[:id])
+      @tube.put "after", aft: @group_name
+
+      waiting = @beanstalk.tubes.list_groups.select { |g| @beanstalk.tubes.stats_group(g).waiting_jobs > 0 }
+      assert_includes waiting, @group_name
+    ensure
+      first.delete if first
+    end
+
+    it "should return names as Strings, whatever they look like" do
+      job = @beanstalk.jobs.find(@tube.put("group job", grp: "20261210")[:id])
+      assert_includes @beanstalk.tubes.list_groups, "20261210"
+    ensure
+      job.delete if job
+    end
+  end # list_groups
 end # Tuber::Tubes

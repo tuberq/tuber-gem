@@ -140,6 +140,24 @@ class Tuber
       StatStruct.from_hash(res[:body])
     end
 
+    # The unfinished job groups: those with jobs not yet deleted, buried ones
+    # included, or `aft:` jobs waiting on them. Tuber 0.23.0 and later.
+    #
+    # To find why an `aft:` job isn't running, look for a group here whose
+    # #stats_group has +waiting_jobs+.
+    #
+    # @return [Array<String>] The groups' names, in no fixed order
+    # @raise [Tuber::UnknownCommandError] The server has no list-groups
+    # @example
+    #   @client.tubes.list_groups
+    #     # => ["import", "batch-1"]
+    #   @client.tubes.list_groups.select { |g| @client.tubes.stats_group(g).waiting_jobs > 0 }
+    #
+    # @api public
+    def list_groups
+      transmit('list-groups')[:body]
+    end
+
     # List of all known beanstalk tubes.
     #
     # @return [Array<Tuber::Tube>] List of all beanstalk tubes.

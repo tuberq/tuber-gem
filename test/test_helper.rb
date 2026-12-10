@@ -97,6 +97,25 @@ class MiniTest::Unit::TestCase
     skip "requires a Tuber server with con-set" unless tuber_cons?
   end
 
+  # Skips the current test unless the server has list-groups, and with it
+  # stats-idp: both came in Tuber 0.23.0. An older one answers
+  # UNKNOWN_COMMAND.
+  def require_list_groups!
+    require_tuber!
+    if $tuber_list_groups.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        client.tubes.list_groups
+        $tuber_list_groups = true
+      rescue Tuber::UnknownCommandError
+        $tuber_list_groups = false
+      ensure
+        client.close
+      end
+    end
+    skip "requires a Tuber server with list-groups and stats-idp" unless $tuber_list_groups
+  end
+
   # Skips the current test unless the server takes put-batch, which it says
   # by reporting max-put-batch in stats (tuberq/tuber#5). Until
   # ghcr.io/tuberq/tuber:latest has it, these run only locally, against a
