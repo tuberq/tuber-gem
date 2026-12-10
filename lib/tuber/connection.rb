@@ -18,15 +18,15 @@ class Tuber
     #   @example
     #     @conn.address # => "localhost:11300"
     # @!attribute host
-    #   @return [String] returns Beanstalkd server host
+    #   @return [String, nil] returns Beanstalkd server host, nil on a Unix socket
     #   @example
     #     @conn.host # => "localhost"
     # @!attribute port
-    #  @return [Integer] returns Beanstalkd server port
+    #  @return [Integer, nil] returns Beanstalkd server port, nil on a Unix socket
     #  @example
     #    @conn.port # => "11300"
     # @!attribute connection
-    #   @return [Net::TCPSocket] returns connection object
+    #   @return [TCPSocket, UNIXSocket] returns connection object
     attr_reader :address, :host, :port, :connection
 
     # @!attribute tubes_watched
@@ -54,6 +54,10 @@ class Tuber
 
     # Default port value for beanstalk connection
     DEFAULT_PORT = 11300
+
+    # What an address that's the path of a Unix socket starts with, as in
+    # tuber's and beanstalkd's `-l unix:<path>`.
+    UNIX_PREFIX = 'unix:'
 
     # Commands that must not be retransmitted after a dropped connection.
     # The socket dying between write and readline leaves the first send's
@@ -92,10 +96,13 @@ class Tuber
     # connect attempt. Every one of them is worth another try: a host coming
     # back from a restart answers EHOSTUNREACH or ETIMEDOUT as readily as
     # ECONNREFUSED, and a raw Errno escaping the connection is a class no
-    # consumer thinks to rescue.
+    # consumer thinks to rescue. The last two are a Unix socket's: ENOENT while
+    # a server that removed its file on the way down is restarting, and EAGAIN
+    # on Linux when its backlog is full.
     CONNECT_ERROR_NAMES = %w[
       ECONNREFUSED ECONNRESET ECONNABORTED ETIMEDOUT
       EHOSTUNREACH EHOSTDOWN ENETUNREACH ENETDOWN EPIPE
+      ENOENT EAGAIN
     ].freeze
 
     # The resolved exception classes, skipping any Errno the platform lacks.
@@ -124,10 +131,13 @@ class Tuber
 
     # Initializes new connection.
     #
-    # @param [String] address beanstalkd instance address.
+    # @param [String] address beanstalkd instance address: a host, with or
+    #   without a port, or `unix:` and the path of a Unix socket. A relative
+    #   path is relative to the directory the process is in now.
     # @example
     #   Tuber::Connection.new('127.0.0.1')
     #   Tuber::Connection.new('127.0.0.1:11300')
+    #   Tuber::Connection.new('unix:/run/tuber.sock')
     #
     #   ENV['TUBER_URL'] = '127.0.0.1:11300'
     #   @b = Tuber.new
@@ -504,6 +514,8 @@ class Tuber
     #  @conn.inspect
     #
     def to_s
+      return "#<Tuber::Connection address=#{address.inspect}>" unless host
+
       "#<Tuber::Connection host=#{host.inspect} port=#{port.inspect}>"
     end
     alias :inspect :to_s
@@ -569,26 +581,19 @@ class Tuber
 
     # Establish a connection based on beanstalk address.
     #
-    # @return [Net::TCPSocket] connection for specified address.
+    # @return [TCPSocket, UNIXSocket] connection for specified address.
     # @raise [Tuber::NotConnected] Could not connect to specified beanstalkd instance.
     # @example
     #  establish_connection('localhost:3005')
     #
     def establish_connection
       @address = address.first if address.is_a?(Array)
-      match = address.split(':')
-      @host, @port = match[0], Integer(match[1] || DEFAULT_PORT)
-
-      tcp_opts = { connect_timeout: config.connect_timeout, resolv_timeout: config.resolv_timeout }.compact
-
-      socket = if RUBY_VERSION >= "3.0" && tcp_opts.any?
-        TCPSocket.new(@host, @port, **tcp_opts)
-      else
-        TCPSocket.new(@host, @port)
-      end
+      unix = address.start_with?(UNIX_PREFIX)
+      socket = unix ? _open_unix_socket : _open_tcp_socket
 
       begin
-        _enable_keepalive(socket) if config.keepalive
+        # Over a Unix socket there's no network to lose the server to.
+        _enable_keepalive(socket) if config.keepalive && !unix
         unless IO_TIMEOUTS # IO#timeout is set per exchange instead, in #_write
           socket.setsockopt(Socket::SOL_SOCKET, Socket::SO_RCVTIMEO, _timeval_for(config.read_timeout)) if config.read_timeout
           socket.setsockopt(Socket::SOL_SOCKET, Socket::SO_SNDTIMEO, _timeval_for(config.write_timeout)) if config.write_timeout
@@ -1030,6 +1035,35 @@ class Tuber
       connection.timeout = read_timeout if IO_TIMEOUTS
     end
 
+    # @return [TCPSocket] A connection to the address's host and port
+    def _open_tcp_socket
+      match = address.split(':')
+      @host, @port = match[0], Integer(match[1] || DEFAULT_PORT)
+
+      tcp_opts = { connect_timeout: config.connect_timeout, resolv_timeout: config.resolv_timeout }.compact
+
+      if RUBY_VERSION >= "3.0" && tcp_opts.any?
+        TCPSocket.new(@host, @port, **tcp_opts)
+      else
+        TCPSocket.new(@host, @port)
+      end
+    end
+
+    # Makes a relative path absolute first, so that a reconnect finds the same
+    # socket if the process has since changed directory. Not with
+    # File.absolute_path, which resolves a `..` without following symlinks, or
+    # File.expand_path, which expands a `~`: the server does neither.
+    #
+    # @return [UNIXSocket] A connection to the socket at the address's path
+    def _open_unix_socket
+      path = address.delete_prefix(UNIX_PREFIX)
+      raise ArgumentError, "a unix: address needs a path, as in unix:/run/tuber.sock" if path.empty?
+
+      path = File.join(Dir.pwd, path) unless path.start_with?('/')
+      @address = UNIX_PREFIX + path
+      UNIXSocket.new(path)
+    end
+
     # How long the reply to +command+ may take: read_timeout, plus however
     # long the command asks the server to hold it before answering. A plain
     # reserve waits as long as it takes by design, so it has no deadline;
@@ -1258,7 +1292,7 @@ class Tuber
     # @param [Exception, nil] cause The error that stopped the connect
     # @raise [Tuber::NotConnected] Beanstalkd is no longer connected
     def _raise_not_connected!(cause = nil)
-      message = "Connection to beanstalk '#{@host}:#{@port}' is closed!"
+      message = "Connection to beanstalk '#{@host ? "#{@host}:#{@port}" : @address}' is closed!"
       message += " (#{cause.class}: #{cause.message})" if cause && !cause.is_a?(Tuber::NotConnected)
       raise Tuber::NotConnected, message
     end

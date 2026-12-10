@@ -100,6 +100,22 @@ The above options are all defaults, so only include a configuration block if you
 @tuber.close
 ```
 
+#### Unix sockets
+
+`unix:` and a path connects to a server on the same machine by a Unix socket,
+which saves finding each project's server a port:
+
+```ruby
+@tuber = Tuber.new('unix:/run/tuber.sock')
+```
+
+The server is a Tuber 0.24.0 or a beanstalkd started with the same address, as in
+`tuber server -l unix:/run/tuber.sock`. A relative path, such as
+`unix:tmp/tuber.sock`, is relative to the directory the process is in when it
+connects first. The system limits the path to about 100 bytes, counting that
+directory. The timeouts for connecting and the keepalive settings are TCP's, and
+do nothing on a Unix socket.
+
 #### Surviving a server restart
 
 An established connection heals itself: when a command notices the socket has

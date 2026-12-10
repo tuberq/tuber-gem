@@ -3,6 +3,7 @@
 # test/connection_test.rb
 
 require File.expand_path('../test_helper', __FILE__)
+require 'tmpdir'
 
 # Logs the port of every TCPSocket.new while $connects is an Array, and stalls
 # a connect to a port in $connect_stall (port => seconds) to widen a race.
@@ -41,8 +42,7 @@ class OutageProxy
   end
 
   def start
-    @listener = TCPServer.new('127.0.0.1', @port || 0)
-    @port = @listener.addr[1]
+    @listener = listen
     @sockets = []
     @acceptor = Thread.new do
       loop do
@@ -74,7 +74,46 @@ class OutageProxy
   def stop
     @listener.close
     @acceptor.join
+    # On Linux, a close doesn't reach the other end while a thread is reading
+    # from the socket, as the copying ones are. A shutdown does.
+    @sockets.each { |socket| socket.shutdown rescue nil }
     @sockets.each { |socket| socket.close rescue nil }
+  end
+
+  private
+
+  def listen
+    listener = TCPServer.new('127.0.0.1', @port || 0)
+    @port = listener.addr[1]
+    listener
+  end
+end
+
+# An OutageProxy on a Unix socket, so the tests of `unix:` addresses run
+# whatever the server under test listens on. #stop removes the socket's file,
+# as tuber does when it's shut down; #crash leaves it, as a killed one does.
+class UnixOutageProxy < OutageProxy
+  attr_reader :path
+
+  def initialize(path, upstream_host, upstream_port)
+    @path = path
+    super(upstream_host, upstream_port)
+  end
+
+  def stop
+    crash
+    File.delete(@path)
+  end
+
+  def crash
+    OutageProxy.instance_method(:stop).bind(self).call
+  end
+
+  private
+
+  def listen
+    File.delete(@path) if File.exist?(@path)
+    UNIXServer.new(@path)
   end
 end
 
@@ -972,6 +1011,161 @@ describe Tuber::Connection do
       assert_equal "Connection to beanstalk '#{bc.host}:#{bc.port}' is closed!", err.message
     end
   end # NotConnected messages
+
+  describe 'for a unix: address' do
+    before do
+      # Resolved, as macOS's temporary directory is behind a symlink, which
+      # Dir.chdir follows.
+      @dir = File.realpath(Dir.mktmpdir('tuber'))
+      @path = File.join(@dir, 'tuber.sock')
+      @proxy = UnixOutageProxy.new(@path, tuber_host, tuber_port)
+      Tuber.configure do |config|
+        config.connect_retries        = 3
+        config.connect_retry_interval = 0.01
+      end
+    end
+
+    after do
+      Tuber.configure do |config|
+        config.connect_retries        = 0
+        config.connect_retry_interval = Tuber::Connection::DEFAULT_RETRY_INTERVAL
+      end
+      @client.close if @client
+      @proxy.stop rescue nil
+      FileUtils.remove_entry(@dir)
+    end
+
+    # Waits until a connection that's been closed can be seen to be: its
+    # reads are at the end.
+    def wait_for_close(client)
+      assert IO.select([client.connection.connection], nil, nil, 2), "the connection wasn't closed"
+    end
+
+    it "puts and reserves over the socket, which has no host or port" do
+      @client = Tuber.new("unix:#{@path}")
+      conn = @client.connection
+
+      assert_kind_of UNIXSocket, conn.connection
+      assert_equal "unix:#{@path}", conn.address
+      assert_nil conn.host
+      assert_nil conn.port
+      assert_equal %(#<Tuber::Connection address="unix:#{@path}">), conn.to_s
+
+      @client.tubes['unix-test'].put('over a socket')
+      @client.tubes.watch!('unix-test')
+      job = @client.tubes.reserve(1)
+      assert_equal 'over a socket', job.body
+      job.delete
+    end
+
+    it "takes one from TUBER_URL" do
+      ENV['TUBER_URL'] = " unix:#{@path}\n"
+      @client = Tuber.new
+      assert_equal "unix:#{@path}", @client.connection.address
+    ensure
+      ENV.delete('TUBER_URL')
+    end
+
+    it "takes one in an array" do
+      @client = Tuber.new(["unix:#{@path}"])
+      assert_equal "unix:#{@path}", @client.connection.address
+    end
+
+    it "keeps a relative path's place when the process changes directory" do
+      Dir.chdir(@dir) { @client = Tuber.new('unix:tuber.sock') }
+
+      # The address is the one to connect again with, as schedules.sync does.
+      assert_equal "unix:#{@path}", @client.connection.address
+      @client.connection.reconnect!
+      assert_equal 'OK', @client.connection.transmit('stats')[:status]
+    end
+
+    it "doesn't expand a ~, as the server doesn't" do
+      err = assert_raises(Tuber::NotConnected) { Dir.chdir(@dir) { Tuber.new('unix:~/t.sock') } }
+      assert_includes err.message, "'unix:#{@dir}/~/t.sock'"
+    end
+
+    it "leaves a .. to the system, which follows a symlink before it" do
+      # As the server does: going up from current is going up from releases/5.
+      FileUtils.mkdir_p(File.join(@dir, 'releases/5'))
+      File.symlink('releases/5', File.join(@dir, 'current'))
+      proxy = UnixOutageProxy.new(File.join(@dir, 'releases/up.sock'), tuber_host, tuber_port)
+
+      client = Tuber.new("unix:#{@dir}/current/../up.sock")
+      assert_equal 'OK', client.connection.transmit('stats')[:status]
+      client.close
+
+      client = Dir.chdir(@dir) { Tuber.new('unix:current/../up.sock') }
+      assert_equal 'OK', client.connection.transmit('stats')[:status]
+    ensure
+      client.close if client
+      proxy.stop if proxy
+    end
+
+    it "says so when the path is too long" do
+      err = assert_raises(Tuber::NotConnected) { Tuber.new("unix:/#{'p' * 200}") }
+      assert_match(/too long/, err.message)
+    end
+
+    it "says so when there's no path" do
+      err = assert_raises(Tuber::NotConnected) { Tuber.new('unix:') }
+      assert_match(/needs a path/, err.message)
+    end
+
+    it "names the path when it can't connect" do
+      @proxy.stop
+
+      err = assert_raises(Tuber::NotConnected) { Tuber.new("unix:#{@path}") }
+
+      assert err.message.start_with?("Connection to beanstalk 'unix:#{@path}' is closed!"),
+        "expected the path in the message, got #{err.message.inspect}"
+      assert_kind_of Errno::ENOENT, err.cause
+    end
+
+    it "rides out a restart that takes the file away, and puts its tubes back" do
+      @client = Tuber.new("unix:#{@path}")
+      @client.tubes.watch!('unix-test')
+      @proxy.stop
+      wait_for_close(@client)
+
+      tries = 0
+      @client.connection.stubs(:sleep).with do
+        tries += 1
+        @proxy.start if tries == 2
+        true
+      end
+
+      assert_equal ['unix-test'], @client.connection.transmit('list-tubes-watched')[:body]
+      assert_equal 2, tries
+    end
+
+    it "rides out one that leaves the file behind" do
+      @client = Tuber.new("unix:#{@path}")
+      @client.connection.transmit('stats') # so the proxy has accepted it
+      @proxy.crash
+      wait_for_close(@client)
+
+      tries = 0
+      @client.connection.stubs(:sleep).with do
+        tries += 1
+        @proxy.start if tries == 2
+        true
+      end
+
+      assert_equal 'OK', @client.connection.transmit('stats')[:status]
+      assert_equal 2, tries
+    end
+
+    it "tries again when the server has no room for another connection yet" do
+      # Linux's answer for a socket whose backlog is full. TCP's is to wait.
+      socket = UNIXSocket.new(@path)
+      UNIXSocket.stubs(:new).raises(Errno::EAGAIN.new).then.returns(socket)
+
+      @client = Tuber.new("unix:#{@path}")
+
+      assert_same socket, @client.connection.connection
+    end
+  end # unix: address
 
   describe 'for #close' do
     before do

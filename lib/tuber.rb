@@ -14,9 +14,11 @@ class Tuber
 
   # Initialize new instance of Tuber
   #
-  # @param [String] address in the form "host:port"
+  # @param [String] address in the form "host:port", or "unix:path" for a
+  #   server listening on a Unix socket
   # @example
   #   Tuber.new('127.0.0.1:11300')
+  #   Tuber.new('unix:/run/tuber.sock')
   #
   #   ENV['TUBER_URL'] = '127.0.0.1:11300'
   #   @b = Tuber.new
