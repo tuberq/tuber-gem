@@ -1307,6 +1307,155 @@ describe Tuber::Connection do
     end
   end # connect that drops before its tube state is back
 
+  describe 'for a connect that drops once the command is sent again' do
+    # The same outage for a client with no tube state: nothing is replayed,
+    # so the reconnect looked good, and the command sent again was the first
+    # to find it wasn't. It reconnected and sent it again, at once and for as
+    # long as the outage lasted: thousands of connects a second.
+    before do
+      @proxy = OutageProxy.new(tuber_host, tuber_port)
+      @client = Tuber.new("127.0.0.1:#{@proxy.port}")
+      @conn = @client.connection
+      @conn.transmit('list-tube-used')
+    end
+
+    after do
+      @client.close rescue nil
+      @proxy.stop rescue nil
+    end
+
+    # Cuts every connection, and drops the next +count+ made.
+    def restart_dropping(count)
+      @proxy.stop
+      @proxy.drop_next(count)
+      @proxy.start
+    end
+
+    # Sends a command that's safe to send again. Not for long: should it
+    # reconnect without end, the test fails rather than hangs.
+    def send_command(**options)
+      Timeout.timeout(10) { @conn.transmit('list-tube-used', retry_interval: 0.01, **options) }
+    end
+
+    it "spends a try on each, then answers once one holds" do
+      restart_dropping(2)
+
+      assert_equal 'default', send_command[:id]
+
+      assert_equal 2, @proxy.dropped
+    end
+
+    it "raises NotConnected, saying why, once the tries are spent" do
+      restart_dropping(20)
+
+      err = assert_raises(Tuber::NotConnected) { send_command }
+
+      assert_equal Tuber::Connection::MAX_RETRIES, @proxy.dropped
+      assert_match(/EOFError|ECONNRESET|EPIPE/, err.message)
+      refute_nil err.cause
+      assert_nil @conn.connection
+    end
+
+    it "picks up again on the first command after the outage" do
+      restart_dropping(20)
+      assert_raises(Tuber::NotConnected) { send_command }
+      @proxy.drop_next(0)
+
+      assert_equal 'default', send_command[:id]
+    end
+
+    it "waits the retry interval after each" do
+      restart_dropping(2)
+      waits = []
+      @conn.stubs(:sleep).with { |secs| waits << secs }
+
+      send_command(retry_interval: 0.25)
+
+      assert_equal [0.25, 0.25], waits
+    end
+
+    it "counts refused and dropped connects against the same tries" do
+      restart_dropping(20)
+      refusals = 1
+      @conn.singleton_class.prepend(Module.new do
+        define_method(:establish_connection) do
+          refusals -= 1
+          raise Errno::ECONNREFUSED if refusals >= 0
+          super()
+        end
+        protected :establish_connection
+      end)
+
+      assert_raises(Tuber::NotConnected) { send_command }
+
+      assert_equal Tuber::Connection::MAX_RETRIES - 1, @proxy.dropped
+    end
+
+    it "counts them on a connection whose tube state went back on first" do
+      # Each new connection answers the replay, then drops the command.
+      @client.tubes.watch('drops-after-replay')
+      connects = drops = 0
+      @conn.singleton_class.prepend(Module.new do
+        define_method(:establish_connection) do
+          connects += 1
+          super()
+        end
+        protected :establish_connection
+        define_method(:_write) do |data, read_timeout: nil|
+          raise EOFError, 'dropped' if data.start_with?('list-tube-used') && (drops += 1) <= 20
+          super(data, read_timeout: read_timeout)
+        end
+        private :_write
+      end)
+
+      assert_raises(Tuber::NotConnected) { send_command }
+
+      assert_equal Tuber::Connection::MAX_RETRIES, connects
+    end
+
+    it "makes one try for a command on a connection already given up on" do
+      @conn.send(:_drop_socket)
+      @proxy.drop_next(20)
+
+      assert_raises(Tuber::NotConnected) { send_command }
+
+      assert_equal 1, @proxy.dropped
+    end
+
+    it "goes on for as long as it takes when each held a while first" do
+      # A proxy that cuts idle connections: a worker's reserve has to
+      # outlast any number of those.
+      restart_dropping(10)
+      clock = 0
+      @conn.singleton_class.prepend(Module.new { define_method(:_now) { clock += Tuber::Connection::QUICK_DROP } })
+
+      assert_equal 'default', send_command[:id]
+
+      assert_equal 10, @proxy.dropped
+    end
+
+    it "starts the count again after one that held a while" do
+      ages = [0, 0, 60, 0, 0].flat_map { |age| [0, age] } # each connection's start, and its end
+      restart_dropping(5)
+      @conn.singleton_class.prepend(Module.new { define_method(:_now) { ages.shift || 0 } })
+
+      assert_equal 'default', send_command[:id]
+
+      assert_equal 5, @proxy.dropped
+    end
+
+    it "still raises a put's own error, after one reconnect" do
+      restart_dropping(20)
+
+      assert_raises(EOFError, Errno::ECONNRESET, Errno::EPIPE) do
+        Timeout.timeout(10) { @conn.transmit("put 0 0 60 1\r\nx") }
+      end
+
+      # The new connection looked good, and nothing was sent on it.
+      assert_operator @proxy.dropped, :<=, 1
+    end
+  end # connect that drops once the command is sent again
+
   describe 'for drain and undrain commands' do
     it "should return DRAINING status for drain command" do
       @bc = Tuber::Connection.new('localhost')

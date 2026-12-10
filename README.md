@@ -110,10 +110,11 @@ a reservation that died with the old socket, so the original error is raised
 for the caller to decide).
 
 That healing gets three connect attempts a second apart. A connection that
-drops before its tube state is back counts as one of them, as a refused one
-does: a Docker port forward takes connections and drops them while its container
-restarts. A server restart typically takes longer than three seconds, so give
-the client a budget that outlasts it:
+drops before its tube state is back, or within seconds of the command being
+sent again, counts as one of them, as a refused one does: a Docker port forward
+takes connections and drops them while its container restarts. A server restart
+typically takes longer than three seconds, so give the client a budget that
+outlasts it:
 
 ```ruby
 Tuber.configure do |config|

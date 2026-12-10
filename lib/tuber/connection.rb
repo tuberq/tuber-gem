@@ -45,6 +45,13 @@ class Tuber
     #     weight to 1 on a plain `watch`, so "no weight" is state worth keeping.
     attr_reader :tube_weights
 
+    # A command sent again after a reconnect that loses its connection within
+    # this many seconds has spent one of the reconnect's tries (see
+    # #_with_retry). Longer than a Docker port forward takes to drop a
+    # connection to a container that isn't there, which can be 3 seconds, and
+    # shorter than any sensible limit a proxy puts on an idle connection.
+    QUICK_DROP = 5
+
     # Default port value for beanstalk connection
     DEFAULT_PORT = 11300
 
@@ -939,6 +946,16 @@ class Tuber
     # means the server is up but not answering, and the caller hears so
     # rather than waiting on a loop that never ends.
     #
+    # A command sent again can lose its new connection too. Within
+    # QUICK_DROP seconds, that was no connection: something took the connect
+    # for a server that isn't there, as a Docker port forward does while its
+    # container restarts. It spends one of the tries the connect was made
+    # with, and the next waits its turn, as after a refused connect. Without
+    # that the command would be sent again at once, thousands of times a
+    # second, for as long as the outage lasts. One that held for longer was a
+    # real connection, so the next starts on a full set of tries: a worker's
+    # reserve outlasts any number of proxies cutting idle connections.
+    #
     # A connection that was lost and couldn't be healed at the time (the
     # server was still down when the reconnect gave up) is healed before the
     # command: one connect attempt, so commands fail fast while the server is
@@ -948,19 +965,33 @@ class Tuber
     # Callers must not hold the mutex: healing takes it.
     #
     def _with_retry(retry_interval: nil, init: true, tries: MAX_RETRIES, retransmit: true, &block)
+      connect_interval = retry_interval || config.connect_retry_interval || DEFAULT_RETRY_INTERVAL
+      connects_left = reconnected_at = nil
       timed_out = false
       begin
-        _heal_lost_connection(init: init)
+        if (left = _heal_lost_connection(init: init))
+          connects_left, reconnected_at = left, _now
+        end
         socket = @connection
         yield
       rescue EOFError, Errno::ECONNRESET, Errno::EPIPE,
         Errno::ECONNREFUSED, *TIMEOUT_ERRORS => ex
-        _replace_socket(socket, init: init, retry_interval: retry_interval || config.connect_retry_interval)
+        timeout = TIMEOUT_ERRORS.any? { |klass| ex.is_a?(klass) }
+        if retransmit && !timeout && reconnected_at && _now - reconnected_at < QUICK_DROP
+          connects_left -= 1
+          _give_up_on(socket, ex) if connects_left <= 0
+          sleep(connect_interval)
+        else
+          connects_left = _connect_tries
+        end
+        left = _replace_socket(socket, init: init, tries: connects_left, retry_interval: connect_interval)
+        connects_left = left if left
         raise ex unless retransmit
-        if TIMEOUT_ERRORS.any? { |klass| ex.is_a?(klass) }
+        if timeout
           raise ex if timed_out
           timed_out = true
         end
+        reconnected_at = _now
         retry
       rescue Tuber::DrainingError
         tries -= 1
@@ -1049,6 +1080,7 @@ class Tuber
     # socket, and no command goes out on that socket before its tube state.
     #
     # @param [Boolean] init Whether to replay the tube state
+    # @return [Integer, nil] As #_connect returns, or nil with nothing to heal
     # @raise [Tuber::NotConnected] The server still refused, naming why
     def _heal_lost_connection(init:)
       return if @connection || @closed
@@ -1067,14 +1099,33 @@ class Tuber
     #
     # @param [TCPSocket, nil] socket The socket the command was sent on
     # @param [Boolean] init Whether to replay the tube state
+    # @param [Integer] tries The maximum number of connect attempts
     # @param [Numeric] retry_interval The time to wait between connect attempts
+    # @return [Integer, nil] As #_connect returns, or nil when another thread
+    #   had already replaced it
     # @raise [Tuber::NotConnected] Every connect attempt failed
-    def _replace_socket(socket, init:, retry_interval:)
+    def _replace_socket(socket, init:, tries:, retry_interval:)
       @mutex.synchronize do
         return unless @connection.nil? || @connection.equal?(socket)
 
-        _reconnect(tries: _connect_tries, retry_interval: retry_interval, init: init)
+        _reconnect(tries: tries, retry_interval: retry_interval, init: init)
       end
+    end
+
+    # Drops +socket+, unless another thread has replaced it, and raises: the
+    # command's tries are spent. The next command reconnects.
+    #
+    # @param [TCPSocket, nil] socket The socket the command was sent on
+    # @param [Exception] cause What the socket failed with
+    # @raise [Tuber::NotConnected]
+    def _give_up_on(socket, cause)
+      @mutex.synchronize { _drop_socket if @connection.equal?(socket) }
+      _raise_not_connected!(cause)
+    end
+
+    # Seconds on a clock that only goes forward.
+    def _now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     # Drops the current socket, connects again, and replays the tube state
@@ -1083,6 +1134,7 @@ class Tuber
     # @param [Integer] tries The maximum number of attempts to reconnect
     # @param [Numeric] retry_interval The time to wait before the next attempt
     # @param [Boolean] init Whether to replay the tube state
+    # @return [Integer] As #_connect returns
     # @raise [Tuber::NotConnected] Every attempt failed
     # @raise [Tuber::UnexpectedResponse] The server refused part of the tube
     #   state (see #_initialize_tubes)
@@ -1129,6 +1181,9 @@ class Tuber
     # @param [Integer] tries The maximum number of connect attempts
     # @param [Numeric] retry_interval The time to wait between attempts
     # @param [Boolean] init Whether to replay the tube state
+    # @return [Integer] The tries left, counting the one that connected:
+    #   +tries+ if the first did. It isn't spent unless the connection proves
+    #   no good (see #_with_retry).
     # @raise [Tuber::NotConnected] Every attempt failed, naming why, or the
     #   connection was closed
     # @raise [Tuber::UnexpectedResponse] The server refused part of the tube
@@ -1140,7 +1195,7 @@ class Tuber
           break if @closed
 
           _initialize_tubes if init
-          return
+          return tries
         rescue UnexpectedResponse
           raise
         rescue *CONNECT_ERRORS, IOError => ex
