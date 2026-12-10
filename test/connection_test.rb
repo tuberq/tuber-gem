@@ -1293,6 +1293,25 @@ describe Tuber::Connection do
       refute_nil @client.connection.connection
     end
 
+    it "doesn't try again when the server doesn't answer the replay" do
+      # It's up but hung, and each try would wait out read_timeout, with
+      # every other thread waiting for the lock.
+      replays = 0
+      @client.connection.singleton_class.prepend(Module.new do
+        define_method(:_round_trip) do |command, body = nil|
+          raise Errno::ETIMEDOUT if command == 'watch replay-b' && (replays += 1)
+          super(command, body)
+        end
+        private :_round_trip
+      end)
+
+      err = assert_raises(Tuber::NotConnected) { @client.reconnect!(tries: 3, retry_interval: 0.01) }
+
+      assert_equal 1, replays
+      assert_match(/ETIMEDOUT/, err.message)
+      assert_nil @client.connection.connection
+    end
+
     it "stops trying when #close runs meanwhile" do
       restart_dropping(1000)
       worker = Thread.new do
@@ -1413,13 +1432,57 @@ describe Tuber::Connection do
       assert_equal Tuber::Connection::MAX_RETRIES, connects
     end
 
-    it "makes one try for a command on a connection already given up on" do
+    it "has the full set of tries on a connection that was lost before" do
+      # As when a draining server was given up on, and then restarts: the
+      # next command gets through to it just before it goes.
+      @conn.send(:_drop_socket)
+      @proxy.drop_next(2)
+      assert_equal 'default', send_command[:id]
+      assert_equal 2, @proxy.dropped
+
       @conn.send(:_drop_socket)
       @proxy.drop_next(20)
-
       assert_raises(Tuber::NotConnected) { send_command }
+      assert_equal 2 + Tuber::Connection::MAX_RETRIES, @proxy.dropped
+    end
 
-      assert_equal 1, @proxy.dropped
+    it "keeps other threads' commands off the dropped connection while it waits" do
+      # A put sent on it would fail, and not be sent again.
+      restart_dropping(1)
+      waiting = Queue.new
+      @conn.singleton_class.prepend(Module.new do
+        define_method(:sleep) do |secs|
+          waiting << secs
+          super(secs)
+        end
+        private :sleep
+      end)
+      retrier = Thread.new { send_command(retry_interval: 0.5) }
+      Timeout.timeout(5) { waiting.pop }
+
+      id = @conn.transmit("put 0 0 60 1\r\nx")[:id]
+
+      assert_equal 'default', retrier.value[:id]
+      assert id
+    ensure
+      @client.jobs.find(id)&.delete if id
+    end
+
+    it "spends nothing on a connection another thread has replaced" do
+      attempts = 0
+      @conn.expects(:sleep).never
+
+      result = @conn.send(:_with_retry, retry_interval: 0.01) do
+        attempts += 1
+        if attempts <= Tuber::Connection::MAX_RETRIES + 2
+          @conn.reconnect! # stands in for the other thread
+          raise EOFError
+        end
+        :answered
+      end
+
+      assert_equal :answered, result
+      refute_nil @conn.connection
     end
 
     it "goes on for as long as it takes when each held a while first" do

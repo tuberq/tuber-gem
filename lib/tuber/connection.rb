@@ -690,6 +690,8 @@ class Tuber
     #
     # @raise [IOError, SystemCallError] The socket failed partway. #_connect,
     #   which calls this, drops it and counts a failed connect attempt.
+    # @raise [Tuber::NotConnected] The server didn't answer (see
+    #   TIMEOUT_ERRORS). The socket is dropped.
     # @raise [Tuber::UnexpectedResponse] The server refused a command. The
     #   socket is kept, with the state replayed before it.
     def _initialize_tubes
@@ -713,6 +715,9 @@ class Tuber
           warn "tuber: #{ex.status} to #{command.inspect} on reconnect: con: key #{key}'s settings weren't put back"
         end
       end
+    rescue *TIMEOUT_ERRORS => ex
+      _drop_socket
+      _raise_not_connected!(ex)
     end
 
     # One command of #_initialize_tubes. Callers hold the mutex.
@@ -954,13 +959,17 @@ class Tuber
     # that the command would be sent again at once, thousands of times a
     # second, for as long as the outage lasts. One that held for longer was a
     # real connection, so the next starts on a full set of tries: a worker's
-    # reserve outlasts any number of proxies cutting idle connections.
+    # reserve outlasts any number of proxies cutting idle connections. One
+    # that another thread has already replaced spends nothing: what replaced
+    # it may be good.
     #
     # A connection that was lost and couldn't be healed at the time (the
     # server was still down when the reconnect gave up) is healed before the
     # command: one connect attempt, so commands fail fast while the server is
     # down and the first one after it is back picks up where the connection
-    # left off. A connection closed with #close is left closed.
+    # left off. That connect got through, so a command that loses it has the
+    # full set of tries: a server can be reached just before it restarts.
+    # A connection closed with #close is left closed.
     #
     # Callers must not hold the mutex: healing takes it.
     #
@@ -969,22 +978,19 @@ class Tuber
       connects_left = reconnected_at = nil
       timed_out = false
       begin
-        if (left = _heal_lost_connection(init: init))
-          connects_left, reconnected_at = left, _now
+        if _heal_lost_connection(init: init)
+          connects_left ||= _connect_tries
+          reconnected_at = _now
         end
         socket = @connection
         yield
       rescue EOFError, Errno::ECONNRESET, Errno::EPIPE,
         Errno::ECONNREFUSED, *TIMEOUT_ERRORS => ex
         timeout = TIMEOUT_ERRORS.any? { |klass| ex.is_a?(klass) }
-        if retransmit && !timeout && reconnected_at && _now - reconnected_at < QUICK_DROP
-          connects_left -= 1
-          _give_up_on(socket, ex) if connects_left <= 0
-          sleep(connect_interval)
-        else
-          connects_left = _connect_tries
-        end
-        left = _replace_socket(socket, init: init, tries: connects_left, retry_interval: connect_interval)
+        quick = retransmit && !timeout && reconnected_at && _now - reconnected_at < QUICK_DROP
+        connects_left = _connect_tries unless quick
+        left = _replace_socket(socket, init: init, tries: connects_left, retry_interval: connect_interval,
+                               spent_by: quick ? ex : nil)
         connects_left = left if left
         raise ex unless retransmit
         if timeout
@@ -1080,7 +1086,7 @@ class Tuber
     # socket, and no command goes out on that socket before its tube state.
     #
     # @param [Boolean] init Whether to replay the tube state
-    # @return [Integer, nil] As #_connect returns, or nil with nothing to heal
+    # @return [Integer, nil] nil when there was nothing to heal
     # @raise [Tuber::NotConnected] The server still refused, naming why
     def _heal_lost_connection(init:)
       return if @connection || @closed
@@ -1101,26 +1107,25 @@ class Tuber
     # @param [Boolean] init Whether to replay the tube state
     # @param [Integer] tries The maximum number of connect attempts
     # @param [Numeric] retry_interval The time to wait between connect attempts
+    # @param [Exception, nil] spent_by What the socket failed with, when that
+    #   spends the try it was connected with: the rest are left, after a wait.
+    #   The wait holds the mutex, as the ones between connects do, so that no
+    #   other thread sends a command on the dead socket meanwhile.
     # @return [Integer, nil] As #_connect returns, or nil when another thread
     #   had already replaced it
     # @raise [Tuber::NotConnected] Every connect attempt failed
-    def _replace_socket(socket, init:, tries:, retry_interval:)
+    def _replace_socket(socket, init:, tries:, retry_interval:, spent_by: nil)
       @mutex.synchronize do
         return unless @connection.nil? || @connection.equal?(socket)
 
+        _drop_socket
+        if spent_by
+          tries -= 1
+          _raise_not_connected!(spent_by) if tries <= 0
+          sleep(retry_interval)
+        end
         _reconnect(tries: tries, retry_interval: retry_interval, init: init)
       end
-    end
-
-    # Drops +socket+, unless another thread has replaced it, and raises: the
-    # command's tries are spent. The next command reconnects.
-    #
-    # @param [TCPSocket, nil] socket The socket the command was sent on
-    # @param [Exception] cause What the socket failed with
-    # @raise [Tuber::NotConnected]
-    def _give_up_on(socket, cause)
-      @mutex.synchronize { _drop_socket if @connection.equal?(socket) }
-      _raise_not_connected!(cause)
     end
 
     # Seconds on a clock that only goes forward.
@@ -1171,7 +1176,9 @@ class Tuber
     # does while its container restarts, and the socket then drops on the
     # first command of the replay. That is a failed attempt like a refused
     # connect, and the next one replays it all again. A replay the server
-    # refuses isn't tried again: it's up, and would refuse it every time.
+    # refuses isn't tried again: it's up, and would refuse it every time. Nor
+    # is one it doesn't answer: it's up but hung, and each try would hold the
+    # mutex for as long as a read may block.
     #
     # A connection closed with #close stays closed, even when that happens in
     # another thread while this waits between attempts or connects: it stops
@@ -1196,8 +1203,8 @@ class Tuber
 
           _initialize_tubes if init
           return tries
-        rescue UnexpectedResponse
-          raise
+        rescue UnexpectedResponse, NotConnected
+          raise # from the replay: not to be tried again
         rescue *CONNECT_ERRORS, IOError => ex
           _drop_socket
           tries -= 1
