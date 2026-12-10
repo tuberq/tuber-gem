@@ -4,6 +4,13 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## 0.16.1 (December 10 2026)
+
+Fixes `cons.default` not putting a key's interval back after a restart of a
+Tuber that kept its limit, as the one after 0.23.0 does with a WAL.
+
+* Fix `tuber.cons.default(key, limit:, interval:)` leaving the key with no interval after such a restart, so its jobs ran unpaced. It sent both in one `con-set`, whose `if-` checks are all or nothing: the limit the server had kept failed the check, and the interval wasn't set either. Up to Tuber 0.23.0 a restart clears both, so both went back. Each is now a `con-set` of its own, and sets its own setting if the key has none. So a process whose default gives only a limit no longer stops another's interval, and a default that sets just one of the two, the key having the other, reports `applied?` false.
+
 ## 0.16.0 (December 10 2026)
 
 Fixes two ways a client could get an outage wrong when something in front of
