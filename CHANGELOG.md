@@ -4,6 +4,18 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## 0.16.0 (December 10 2026)
+
+Fixes two ways a client could get an outage wrong when something in front of
+the server, such as a Docker port forward, takes connections and drops them:
+giving up after one try, or reconnecting without end. Adds
+`tubes.list_groups` and `tube.stats_idp`, for Tuber 0.23.0.
+
+* Fix a reconnect giving up after one try when the new connection dropped while its tube state was replayed. Its tries covered only the connect, so `reconnect!(tries: 30)`, and the reconnect a command makes by itself, raised `Tuber::NotConnected` with the rest unspent. Such a drop now spends a try, as a refused connect does, and the next one replays it all. A command on a connection already given up on still makes one try, so it fails fast.
+* Fix a command reconnecting without end while its connections dropped. A client with no tube state to replay found out only when it sent the command again, and then reconnected and sent it again at once: thousands of connects a second at full CPU, until the server came back or the local ports ran out, without raising. A connection that drops within 5 seconds of the command being sent again now spends one of the reconnect's tries and waits `connect_retry_interval`, and `Tuber::NotConnected` is raised once they're spent. One that held for longer gives the next a full set of tries, so a worker's `reserve` still outlasts any number of proxies cutting idle connections.
+* `tubes.list_groups` lists the unfinished job groups, for Tuber 0.23.0's `list-groups`: those with jobs not yet deleted, or `aft:` jobs waiting. `tubes.stats_group` shows why an `aft:` job is stuck, but only once you know which group to ask about.
+* `tube.stats_idp(key)` shows what an `idp:` key names in the tube without putting a job, for Tuber 0.23.0's `stats-idp`: the job's `id` and `state`, or, in cooldown, `"deleted"` and `cooldown_left`. It's nil when a put with the key would queue a new job.
+
 ## 0.15.1 (December 10 2026)
 
 Fixes a held job's `release` and `bury` undoing the pri a duplicate put
