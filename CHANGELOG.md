@@ -4,6 +4,13 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## 0.15.1 (December 10 2026)
+
+Fixes a held job's `release` and `bury` undoing the pri a duplicate put
+raised it to.
+
+* Fix a default `release` or `bury` of a held job undoing a raise of its pri. Since 0.14 they took the pri from the stats the job was reserved with, on the grounds that only the holder can change it, but a put with the job's `idp:` key is a duplicate, and Tuber raises the job's pri to the put's if that's more urgent, reserved or not. The release or bury then put back the pri it was reserved with, and so did `process!` releasing a job for a `retry_on` error. A held job with an idempotency key now asks `stats-job` for its pri, and `process!` leaves the pri to `release`. Its delay is still the holder's alone, so `release` asks only for the defaults it's missing: `release(pri: 7)` on such a job asks nothing.
+
 ## 0.15.0 (December 9 2026)
 
 Sets a `con:` key's limit and interval in the server, for Tuber 0.22.0's
