@@ -288,8 +288,17 @@ class MiniTest::Unit::TestCase
     end
   end
 
-  # Run clean up after each test to ensure clean state in all tests
+  # Run clean up after each test to ensure clean state in all tests. Closes the
+  # test's connection first, since the server makes a job it still holds ready
+  # again when it goes. Left open, that's whenever Ruby collects it, which can
+  # be between a later test's put and its reserve.
   def teardown
-    flush_all
+    return unless @beanstalk.is_a?(Tuber)
+
+    @beanstalk.close
+    client = Tuber.new(tuber_address)
+    flush_all(client)
+  ensure
+    client.close if client
   end
 end
