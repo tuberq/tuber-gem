@@ -781,7 +781,7 @@ of them are nil from an older Tuber or beanstalkd.
 
 Jobs wait because no worker is free, or because a `con:` or `rate:` key or a
 pause is holding them back, and more workers help only with the first.
-`time_short_of_workers` (Tuber after 0.25.0) tells you which:
+`time_short_of_workers` (Tuber 0.26.0+) tells you which:
 
 ```ruby
 # The seconds the tube has had a job that could start, and no worker free to take it.
@@ -790,7 +790,8 @@ stats.time_short_of_workers  # => 84.1
 
 It's a running total, so compare it with a reading from a few minutes before. If
 jobs are waiting and it's growing, more workers would start them sooner. If it
-isn't growing, they're being held back.
+isn't growing, they're being held back. [More, with Prometheus
+alerts](https://github.com/tuberq/tuber/blob/main/docs/statistics.md#short-of-workers).
 
 Tuber's [statistics reference](https://github.com/tuberq/tuber/blob/main/docs/statistics.md#times)
 has the details. All these replace `processing_time_*` and `queue_time_*`, which
