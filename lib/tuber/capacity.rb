@@ -13,15 +13,18 @@ class Tuber
   # Each budget reads one of three ways:
   #
   # * known and limited: +*_used+ and +*_limit+ are Integers (bytes), and
-  #   +*_fraction+ is used / limit;
+  #   +*_fraction+ is used / limit, as Tuber 0.28.0's `/status` has it
+  #   (+memory_percent+, +storage_percent+ and +percent_full+, as percents);
   # * unlimited: +*_used+ is an Integer, +*_limit+ and +*_fraction+ are nil,
   #   and +*_unlimited?+ is true;
   # * unknown, because the server doesn't report the fields (beanstalkd, or a
   #   Tuber older than them): every field is nil and +*_known?+ is false.
   #
-  # A fraction can pass 1.0, because the used figures include what tuber
-  # holds back before refusing a put. At 1.0 every put is refused, except
-  # that the storage budget still takes an empty body until it passes 1.0.
+  # The storage limit is +--max-storage-bytes+ less one WAL segment, which
+  # tuber keeps back for the deletes and other changes that free room. At a
+  # fraction of 1.0 every put is refused, and a put that won't fit in what's
+  # left is refused before then. A fraction can pass 1.0, as those changes
+  # can use the segment kept back, and schedules can take memory.
   #
   # @example Hold back background work once either budget is 80% spent
   #   capacity = tuber.capacity
@@ -31,20 +34,22 @@ class Tuber
   #
   class Capacity < Struct.new(:memory_used, :memory_limit, :storage_used, :storage_limit, keyword_init: true)
     # Disk tuber holds back for WAL churn: one WAL segment, but no less than
-    # this (MIN_WAL_RESERVE in tuber's storage_limit_exceeded).
+    # this (MIN_WAL_RESERVE in tuber's storage_in_use).
     MIN_WAL_RESERVE = 64 * 1024
 
     # Disk tuber allows for a body's record and segment headers on top of the
-    # body itself (BODY_OVERHEAD in tuber's storage_limit_exceeded).
+    # body itself (BODY_OVERHEAD in tuber's storage_limit_exceeded): a put
+    # is refused once its body and this don't fit in storage_limit -
+    # storage_used.
     BODY_OVERHEAD = 64
 
     # Reads the budgets from a `stats` reply body.
     #
-    # Mirrors tuber's memory_in_use and storage_limit_exceeded (0.16 and
-    # 0.17), as far as `stats` shows them. It misses schedule bytes staged by
-    # a sync still in progress (memory) and, on tuber 0.16, the schedule
-    # files on disk (storage). Tuber 0.17 keeps schedules in the WAL, which
-    # binlog-total-bytes counts.
+    # Mirrors tuber's memory_in_use and storage_in_use (0.28.0), which
+    # `/status` and the checks on a put use, as far as `stats` shows them.
+    # It misses schedule bytes staged by a sync still in progress (memory)
+    # and, on tuber 0.16, the schedule files on disk (storage). Tuber 0.17
+    # keeps schedules in the WAL, which binlog-total-bytes counts.
     #
     # @param [Hash{String => Object}] stats The parsed `stats` body
     # @return [Tuber::Capacity]
@@ -75,9 +80,11 @@ class Tuber
       # tell them apart, so its failed WAL reads as unlimited; it refuses
       # every put with INTERNAL_ERROR then anyway.
       persistent = enabled || stats['binlog-failed'] == true
-      return { storage_used: wal + toast, storage_limit: nil } unless persistent && limit.positive?
+      return { storage_used: wal + toast, storage_limit: nil } unless persistent
+      # A failed WAL writes nothing, so it keeps nothing back. A limit of 0
+      # is a limit: -b requires one, and 0 refuses every put.
       reserve = enabled ? [segment, MIN_WAL_RESERVE].max : 0
-      { storage_used: wal + toast + reserve + BODY_OVERHEAD, storage_limit: limit }
+      { storage_used: wal + toast, storage_limit: [limit - reserve, 0].max }
     end
 
     # @api private
@@ -92,9 +99,11 @@ class Tuber
       memory_limit && memory_used.fdiv(memory_limit)
     end
 
-    # @return [Float, nil] storage_used / storage_limit; nil if unlimited or unknown
+    # @return [Float, nil] storage_used / storage_limit, or 1.0 if the limit
+    #   is 0, as one that's under a WAL segment is; nil if unlimited or unknown
     def storage_fraction
-      storage_limit && storage_used.fdiv(storage_limit)
+      return nil unless storage_limit
+      storage_limit.zero? ? 1.0 : storage_used.fdiv(storage_limit)
     end
 
     # The fuller of the two budgets.

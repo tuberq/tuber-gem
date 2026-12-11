@@ -52,26 +52,45 @@ describe Tuber::Capacity do
   end
 
   describe "for storage" do
-    # WAL + TOAST, plus the one-segment WAL reserve and per-body overhead
-    # tuber's storage_limit_exceeded holds back before refusing a put.
-    it "adds WAL, TOAST and tuber's reserve, against max-storage-bytes" do
+    # As tuber's storage_in_use: WAL + TOAST, against max-storage-bytes less
+    # the one WAL segment it keeps back for the changes that free room.
+    it "adds WAL and TOAST, against max-storage-bytes less a WAL segment" do
       capacity = Tuber::Capacity.from_stats(persistent_stats)
-      assert_equal 3 * MIB + 7 * MIB + 10 * MIB + 64, capacity.storage_used
-      assert_equal 100 * MIB, capacity.storage_limit
-      assert_in_delta 0.2, capacity.storage_fraction, 0.000001
+      assert_equal 3 * MIB + 7 * MIB, capacity.storage_used
+      assert_equal 90 * MIB, capacity.storage_limit
+      assert_in_delta 1 / 9.0, capacity.storage_fraction, 0.000001
     end
 
-    it "reserves at least 64 KiB for a small WAL segment" do
+    it "is nothing used for an empty server" do
+      stats = persistent_stats('binlog-total-bytes' => 0, 'toast-total-bytes' => 0)
+      assert_equal 0.0, Tuber::Capacity.from_stats(stats).storage_fraction
+    end
+
+    it "keeps back at least 64 KiB for a small WAL segment" do
       capacity = Tuber::Capacity.from_stats(persistent_stats('binlog-max-size' => 4096))
-      assert_equal 3 * MIB + 7 * MIB + 64 * 1024 + 64, capacity.storage_used
+      assert_equal 100 * MIB - 64 * 1024, capacity.storage_limit
     end
 
-    it "reserves nothing for the WAL once it has failed" do
+    it "keeps nothing back for the WAL once it has failed" do
       stats = persistent_stats('binlog-enabled' => false, 'binlog-failed' => true,
                                'binlog-max-size' => 0, 'binlog-total-bytes' => 0)
       capacity = Tuber::Capacity.from_stats(stats)
-      assert_equal 7 * MIB + 64, capacity.storage_used
+      assert_equal 7 * MIB, capacity.storage_used
       assert_equal 100 * MIB, capacity.storage_limit
+    end
+
+    # -b requires a limit, so 0 is one, and tuber refuses every put.
+    it "is full at max-storage-bytes 0" do
+      capacity = Tuber::Capacity.from_stats(persistent_stats('max-storage-bytes' => 0))
+      assert_equal 0, capacity.storage_limit
+      assert_equal 1.0, capacity.storage_fraction
+      refute capacity.storage_unlimited?
+    end
+
+    it "is full with a limit no bigger than a WAL segment" do
+      capacity = Tuber::Capacity.from_stats(persistent_stats('max-storage-bytes' => 4 * MIB))
+      assert_equal 0, capacity.storage_limit
+      assert_equal 1.0, capacity.storage_fraction
     end
 
     it "reports an in-memory server as unlimited" do
@@ -93,28 +112,29 @@ describe Tuber::Capacity do
       assert Tuber::Capacity.from_stats(stats).storage_unlimited?
     end
 
-    it "reports max-storage-bytes 0 as unlimited" do
-      capacity = Tuber::Capacity.from_stats(persistent_stats('max-storage-bytes' => 0))
-      assert capacity.storage_unlimited?
-      assert_nil capacity.storage_fraction
-    end
   end
 
   describe "for #fraction" do
     it "is the fuller budget" do
       capacity = Tuber::Capacity.from_stats(persistent_stats)
       assert_equal 0.25, capacity.fraction
-      capacity = Tuber::Capacity.from_stats(persistent_stats('toast-total-bytes' => 67 * MIB))
+      capacity = Tuber::Capacity.from_stats(persistent_stats('toast-total-bytes' => 69 * MIB))
       assert_in_delta 0.8, capacity.fraction, 0.000001
     end
 
+    # Without -b, tuber ignores max-storage-bytes.
+    def in_memory_stats(overrides = {})
+      persistent_stats('binlog-enabled' => false, 'binlog-max-size' => 0,
+                       'binlog-total-bytes' => 0, 'toast-total-bytes' => 0).merge(overrides)
+    end
+
     it "ignores an unlimited budget" do
-      capacity = Tuber::Capacity.from_stats(persistent_stats('max-storage-bytes' => 0))
+      capacity = Tuber::Capacity.from_stats(in_memory_stats)
       assert_equal 0.25, capacity.fraction
     end
 
     it "is nil when both budgets are unlimited" do
-      capacity = Tuber::Capacity.from_stats(persistent_stats('max-jobs-size' => 0, 'max-storage-bytes' => 0))
+      capacity = Tuber::Capacity.from_stats(in_memory_stats('max-jobs-size' => 0))
       assert_nil capacity.fraction
       assert capacity.known?
     end
@@ -176,6 +196,30 @@ describe Tuber::Capacity do
       # well under its body size; it is never nothing.
       assert capacity.memory_used.positive?
       assert capacity.storage_known?
+    end
+
+    # From Tuber 0.28.0, /status on the metrics port has the same figures, as
+    # percents to one place. Run with TUBER_TEST_STATUS_URL set to it, as
+    # http://localhost:11301/status, to check that they agree.
+    it "agrees with the server's /status" do
+      url = ENV['TUBER_TEST_STATUS_URL']
+      skip "set TUBER_TEST_STATUS_URL to check /status" unless url
+      require 'net/http'
+      require 'json'
+      @beanstalk = Tuber.new(tuber_address)
+      require_tuber!
+      @beanstalk.tubes.find('gemtest.capacity').put('x' * 100_000)
+      capacity = @beanstalk.capacity
+      status = JSON.parse(Net::HTTP.get(URI(url)))
+      { 'memory_percent' => capacity.memory_fraction,
+        'storage_percent' => capacity.storage_fraction,
+        'percent_full' => capacity.fraction }.each do |key, fraction|
+        if fraction
+          assert_in_delta status.fetch(key), fraction * 100, 0.05, key
+        else
+          refute status.key?(key), key
+        end
+      end
     end
   end
 end

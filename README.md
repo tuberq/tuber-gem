@@ -808,11 +808,11 @@ each one is, from a single `stats` round trip:
 capacity = @tuber.capacity
 capacity.memory_used       # => 1_572_864 bytes: jobs plus recurring schedules
 capacity.memory_limit      # => 1_073_741_824
-capacity.storage_used      # => 31_457_344 bytes: WAL plus bodies plus what tuber holds back
-capacity.storage_limit     # => 10_737_418_240
+capacity.storage_used      # => 20_971_520 bytes: WAL plus bodies
+capacity.storage_limit     # => 10_726_932_480: --max-storage-bytes less a WAL segment
 capacity.memory_fraction   # => 0.0015
-capacity.storage_fraction  # => 0.0029
-capacity.fraction          # => 0.0029, the fuller of the two
+capacity.storage_fraction  # => 0.0020
+capacity.fraction          # => 0.0020, the fuller of the two
 ```
 
 That's enough to save the remaining room for work that matters:
@@ -833,15 +833,30 @@ than the field). Then every field for it is nil and `memory_known?` /
 `storage_known?` is false. `fraction` is nil when neither budget is known and
 limited, so a `fraction &&` guard fails open on both.
 
-`storage_used` counts what tuber holds back before refusing a put (one WAL
-segment, and 64 bytes for the headers of the body being put). So a put is
-refused once its body is larger than `storage_limit - storage_used`: at a
-fraction of 1.0, any body that isn't empty. On a persistent server, job bodies are stored
-on disk, so the memory budget mostly tracks how many jobs there are, not how
-big they are.
+`storage_limit` is `--max-storage-bytes` less one WAL segment, which tuber keeps
+back for the deletes and other changes that free room. A put is refused once its
+body and 64 bytes of headers won't fit in `storage_limit - storage_used`, so at a
+fraction of 1.0 every put is. The fraction can pass 1.0, as those changes can use
+the segment kept back. On a persistent server, job bodies are stored on disk, so
+the memory budget mostly tracks how many jobs there are, not how big they are.
 
 Each call asks the server. Cache the result yourself if you check it on every
 put.
+
+From Tuber 0.28.0 a monitor can read the same figures without Ruby:
+`GET /status` on the metrics port has `memory_percent`, `storage_percent` and
+`percent_full`, which is `fraction` as a percent. It has `refused_15m` as well:
+how many puts were refused for being full in the last 15 minutes, which is the
+one to alert on, as clients that didn't try again have lost those jobs. `stats`
+counts them since the server started:
+
+```ruby
+@tuber.stats.puts_refused_memory   # => 0, refused with OUT_OF_MEMORY (Tuber 0.28.0+)
+@tuber.stats.puts_refused_storage  # => 12, refused with OUT_OF_STORAGE
+```
+
+[Tuber's README](https://github.com/tuberq/tuber#readiness--health-checks) has
+the rest of `/status`.
 
 ## Configuration
 
