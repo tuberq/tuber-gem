@@ -4,6 +4,17 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## 0.18.0 (December 11 2026)
+
+For Tuber 0.25.0 to 0.28.0: stats-tube's histograms come as Hashes, and
+`capacity` agrees with Tuber 0.28.0's `/status`, which changes the storage
+figures it gives.
+
+* **`capacity`'s storage figures change**, to agree with Tuber 0.28.0's `/status`, whose `percent_full` is now `capacity.fraction * 100`. `storage_used` was the WAL and bodies plus the WAL segment tuber keeps back and 64 bytes, against all of `--max-storage-bytes`. It's now the WAL and bodies, and `storage_limit` is `--max-storage-bytes` less that segment, as tuber has them. Both reach 1.0 where puts are refused, but the old fraction read higher before that: 0.25 for an empty server with a 40 MiB limit and 10 MiB segments, where it's now 0. So a check such as `fraction >= 0.8` trips later, and the same as an alert on `percent_full` over 80. Older Tubers refuse puts by the same sum, so it holds for them too.
+* Fix `capacity` reading a `--max-storage-bytes` of 0 as unlimited on a persistent server. `-b` requires a limit, and 0 refuses every put, so a `fraction &&` guard let through puts that were all refused. It now reads as a `storage_fraction` of 1.0, as does a limit under one WAL segment.
+* `stats-tube`'s maps of numbers, from Tuber 0.25.0, are Hashes: `tube.stats.time_ready_within[30]` is how many jobs started within 30 seconds, where it was the 31st character of the text. Their keys and values are Integers or Floats, as the server writes them. Anything else in braces stays text.
+* The README has how long jobs wait and run (Tuber 0.25.0+), `time_short_of_workers` to tell whether more workers would help (Tuber 0.26.0+), and `/status`'s fields and the puts refused for being full, `stats.puts_refused_memory` and `puts_refused_storage` (Tuber 0.28.0+).
+
 ## 0.17.0 (December 10 2026)
 
 For Tuber 0.24.0: `rate:` keys, which limit how often jobs start, and Unix
