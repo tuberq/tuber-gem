@@ -1843,7 +1843,7 @@ describe Tuber::Connection do
 
   describe 'for a server without reserve-meta' do
     before do
-      @beanstalk = Tuber.new(tuber_address) # cleared by the suite's teardown
+      @beanstalk = Tuber.new(tuber_address, session: false) # cleared by the suite's teardown
       @tube = @beanstalk.tubes["gemtest.nometa.#{rand(1 << 30)}"]
     end
 

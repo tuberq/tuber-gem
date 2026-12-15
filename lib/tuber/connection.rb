@@ -77,11 +77,20 @@ class Tuber
     # error is re-raised so the caller decides. Everything else (reserve,
     # watch, stats, peek, ...) converges to the same state on a re-send and
     # keeps the transparent retry.
+    #
+    # In a session the reservation outlives the socket, so the server can be
+    # asked: one that still has the job reserved for this client never ran a
+    # command that would have ended that, and it's sent again (see
+    # #_with_retry).
     NON_IDEMPOTENT_COMMANDS = %w[put put-batch delete delete-batch release bury touch touch-all kick kick-job].freeze
 
     # Commands answered with RESERVED lines. Before a socket's first one the
     # connection asks for the job's stats on them (see #_ask_for_reserve_meta).
     RESERVE_COMMANDS = %w[reserve reserve-with-timeout reserve-job reserve-batch].freeze
+
+    # Commands for a job by its id that end this connection's reservation of
+    # it, if it has one.
+    SETTLING_COMMANDS = %w[delete release bury].freeze
 
     # con-set's and rate-set's replies: applied, or not because an `if-` check
     # failed. Each has the key's limit or interval in force after it (see
@@ -146,6 +155,9 @@ class Tuber
     #   being relative to the directory the process is in now; or
     #   `http[s]://host[:port][/path]`, for tuber's --http-port or a proxy in
     #   front of it
+    # @param [Boolean, String, Symbol, nil] session Whether to keep the jobs it
+    #   has reserved when the connection drops, or a name to do it under, as
+    #   for Tuber.new. nil for Tuber::Configuration#sessions.
     # @example
     #   Tuber::Connection.new('127.0.0.1')
     #   Tuber::Connection.new('127.0.0.1:11300')
@@ -159,8 +171,14 @@ class Tuber
     #
     # @raise [Tuber::NotConnected] Could not connect. The underlying error is
     #   named in the message and kept as the exception's +cause+.
+    # @raise [ArgumentError] +session+ is a name tuber wouldn't take
     #
-    def initialize(address)
+    def initialize(address, session: nil)
+      session = config.sessions if session.nil?
+      if session
+        @session = Session.new(session == true ? nil : session)
+        ObjectSpace.define_finalizer(self, Session.finalizer(@session))
+      end
       @address = address || _host_from_env || Tuber.configuration.tuber_url
       @mutex = Mutex.new
       @closed = false
@@ -174,8 +192,8 @@ class Tuber
 
       _connect(tries: config.connect_retries.to_i + 1,
                retry_interval: config.connect_retry_interval)
-    rescue Tuber::NotConnected
-      raise # already carries its cause; do not wrap it twice
+    rescue Tuber::NotConnected, ArgumentError
+      raise # already carries its cause; do not wrap it twice. Or a bad session name
     rescue => ex
       _raise_not_connected!(ex)
     end
@@ -199,18 +217,28 @@ class Tuber
       command = command.to_s.b
       verb = command[/\A\S+/]
       retransmit = !NON_IDEMPOTENT_COMMANDS.include?(verb)
-      _with_retry(retransmit: retransmit, **options.slice(:retry_interval, :init)) do
+      settles = SETTLING_COMMANDS.include?(verb)
+      job_id = command[/\A\S+ (\d+)/, 1] if settles || verb == 'touch'
+      jobs = verb == 'touch-all' ? :any : [job_id].compact
+      _with_retry(retransmit: retransmit, unless_lost: jobs, **options.slice(:retry_interval, :init)) do
         @mutex.synchronize do
           _raise_not_connected! unless connection
 
-          _ask_for_reserve_meta if RESERVE_COMMANDS.include?(verb)
+          reserves = RESERVE_COMMANDS.include?(verb)
+          _prepare_to_reserve if reserves
           _write(command + "\r\n", read_timeout: _read_timeout_for(command))
           res = _read_line
           response = parse_response(command, res)
           _remember_reserve_meta(response) if verb == 'reserve-meta'
+          @session&.reserved(response[:id]) if reserves
+          @session&.settled(job_id) if settles
           response
         end
       end
+    rescue IOError, SystemCallError
+      raise unless verb == 'delete' && _delete_got_in?(job_id)
+
+      { status: 'DELETED' }
     end
 
     # Reserves a batch of jobs atomically.
@@ -237,7 +265,7 @@ class Tuber
           _raise_not_connected! unless connection
 
           cmd = timeout ? "reserve-batch #{count} #{timeout}" : "reserve-batch #{count}"
-          _ask_for_reserve_meta
+          _prepare_to_reserve
           _write(cmd + "\r\n", read_timeout: _read_timeout_for(cmd))
 
           header = _read_line.chomp
@@ -252,12 +280,14 @@ class Tuber
             _, job_id, bytes_str, *fields = _read_line.chomp.split(/\s/)
             [job_id, _read_body(bytes_str.to_i, cmd), fields]
           end
-          frames.map do |job_id, body, fields|
+          jobs = frames.map do |job_id, body, fields|
             res = { status: "RESERVED", id: job_id, body: config.job_parser.call(body) }
             stats = ReplyBody.reserve_fields(fields)
             res[:reserve_stats] = stats if stats
             res
           end
+          @session&.reserved(*jobs.map { |job| job[:id] })
+          jobs
         end
       end
     end
@@ -467,11 +497,17 @@ class Tuber
     # Tuber::NotConnected until #reconnect! is called; a connection lost any
     # other way reconnects by itself on the next command.
     #
+    # Any jobs it has reserved go back to their queues.
+    #
     # @example
     #  @conn.close
     #
     def close
       @closed = true
+      if @session
+        @session.quit
+        @session.start_over
+      end
       _drop_socket
     end
 
@@ -485,7 +521,8 @@ class Tuber
     # connection across an outage. Prefer it to building a new Tuber: a fresh
     # Connection makes a single connect attempt by default (see
     # Tuber::Configuration#connect_retries) and starts with no tube state, so
-    # the caller has to re-watch and re-weight everything by hand.
+    # the caller has to re-watch and re-weight everything by hand. Nor has it
+    # the jobs this one has reserved, which in a session come back too.
     #
     # It waits for a command another thread has in progress on this
     # connection, so that nothing goes out on the new socket before its tube
@@ -687,6 +724,20 @@ class Tuber
 
     private
 
+    # Puts back on a freshly established socket what the last one had: the
+    # session, so the jobs it has reserved, and with +init+ the tube state.
+    # The session goes first, as a refusal of the tube state stops there.
+    # Callers hold the mutex.
+    #
+    # @raise As #_initialize_tubes
+    def _restore_state(init)
+      _join_session if @session&.joined?
+      _initialize_tubes if init
+    rescue *TIMEOUT_ERRORS => ex
+      _drop_socket
+      _raise_not_connected!(ex)
+    end
+
     # Replays this connection's tube state onto a freshly established socket.
     # Weights and reserve mode are per-connection server state that a new socket
     # resets, so a reconnect that only re-watched the tube names would silently
@@ -716,8 +767,8 @@ class Tuber
     #
     # @raise [IOError, SystemCallError] The socket failed partway. #_connect,
     #   which calls this, drops it and counts a failed connect attempt.
-    # @raise [Tuber::NotConnected] The server didn't answer (see
-    #   TIMEOUT_ERRORS). The socket is dropped.
+    #   #_restore_state makes a NotConnected of a server that didn't answer
+    #   (see TIMEOUT_ERRORS).
     # @raise [Tuber::UnexpectedResponse] The server refused a command. The
     #   socket is kept, with the state replayed before it.
     def _initialize_tubes
@@ -741,9 +792,6 @@ class Tuber
           warn "tuber: #{ex.status} to #{command.inspect} on reconnect: #{name}'s default wasn't put back"
         end
       end
-    rescue *TIMEOUT_ERRORS => ex
-      _drop_socket
-      _raise_not_connected!(ex)
     end
 
     # Takes back #transmit_default, if +name+'s default is still +command+:
@@ -786,6 +834,13 @@ class Tuber
     def _read_line
       line = connection.readline
       raise EOFError, "the connection closed partway through a reply" unless line.end_with?("\n")
+
+      @session&.waiting = false
+      if line.start_with?('SESSION_TAKEN')
+        # Under the same ID the two would go on taking it from each other.
+        @session&.give_up_name
+        raise SessionTaken, "another client took over this connection's session"
+      end
       return line unless line.start_with?('HTTP/')
 
       _drop_socket
@@ -804,6 +859,70 @@ class Tuber
       raise ExpectedCrlfError.new('EXPECTED_CRLF', cmd) unless connection.read(2) == "\r\n"
 
       body
+    end
+
+    # What goes out before a socket's first reserve: the session, which tuber
+    # takes only before it, and the request for each job's stats. A connection
+    # that only puts sends neither. Callers hold the mutex.
+    def _prepare_to_reserve
+      _join_session if @session && !@session.sent_on?(connection)
+      _ask_for_reserve_meta
+    end
+
+    # Starts this connection's session, or resumes it on a new socket. Callers
+    # hold the mutex.
+    #
+    # A resumed one is asked which jobs it has, since it may not be the jobs
+    # this client had. One whose ttr ran out meanwhile has gone back to its
+    # queue. And there can be one the client never saw, if the old socket
+    # dropped as the server handed it over: it's released, or it would wait
+    # out its ttr, or longer with a #touch_all keeping it.
+    #
+    # Any other answer means no session, so jobs go back when the socket
+    # drops, as they always did: beanstalkd and tuber up to 0.30.0 answer
+    # UNKNOWN_COMMAND.
+    def _join_session
+      @session.give_up_name if @session.forked?
+      status, state = _round_trip("session #{@session.id}").split(' ')
+      return @session.sent(connection, joined: false) unless status == 'SESSION'
+      return @session.sent(connection, joined: true) unless state == 'resumed'
+      return _replace_old_session unless @session.ours?
+
+      pris = _replay('list-reserved')[:body].to_h do |line|
+        id, *fields = line.split(' ')
+        [id, ReplyBody.words(fields)['pri']]
+      end
+      known, unseen = pris.keys.partition { |id| @session.holds?([id]) }
+      unseen.each { |id| _round_trip("release #{id} #{pris[id]} 0") }
+      @session.sent(connection, joined: true, jobs: known)
+    end
+
+    # A session with a fixed ID that the server already had: an earlier
+    # process's, killed with jobs in hand. They go back with `quit`, which
+    # counts them as lost: a release would start that count again, and a job
+    # that kills its worker every time would never be buried. Then this client
+    # connects again, for a session of its own.
+    def _replace_old_session
+      _write("quit\r\n")
+      connection.read # to the end, so the server has done it
+      @session.sent(connection, joined: true)
+      _reconnect(tries: _connect_tries, retry_interval: config.connect_retry_interval)
+    end
+
+    # Whether a delete whose answer was lost had got in, which the server can
+    # say once the connection is back in a session: the job isn't there. One
+    # that is there is left alone, as it may be another by the same id, on a
+    # server that restarted without its queue.
+    def _delete_got_in?(job_id)
+      return false unless job_id && @connection && @session&.joined?
+      return false if @session.holds?([job_id]) # it was sent again, and failed again
+
+      transmit("stats-job #{job_id}")
+      false
+    rescue NotFoundError
+      true
+    rescue UnexpectedResponse, NotConnected, IOError, SystemCallError
+      false
     end
 
     # Asks the server to put each job's stats on its RESERVED lines, with
@@ -855,7 +974,8 @@ class Tuber
     #
     # @return [Hash] with :deleted and :not_found counts
     def _delete_batch(ids)
-      _with_retry(retransmit: false) do
+      ids = ids.map(&:to_s)
+      _with_retry(retransmit: false, unless_lost: ids) do
         @mutex.synchronize do
           _raise_not_connected! unless connection
 
@@ -867,6 +987,7 @@ class Tuber
 
           raise UnexpectedResponse.from_status(status, cmd) unless status == "DELETED_BATCH"
 
+          @session&.settled(*ids)
           { deleted: deleted.to_i, not_found: not_found.to_i }
         end
       end
@@ -1001,6 +1122,13 @@ class Tuber
     # @param [Boolean] retransmit Whether the command is safe to re-send after
     #   a reconnect. When false the connection is still healed (reconnect +
     #   tube re-init) but the original connection error is re-raised.
+    # @param [Array<String>, Symbol] unless_lost With +retransmit+ false,
+    #   the ids of the jobs the command is for, or :any for whatever the
+    #   client holds. It's re-sent if the reconnect resumed the session and
+    #   the server still has one of them reserved for it: the command would
+    #   have ended that, or for a touch does no harm twice. The old socket's
+    #   can't run later: the server refuses it once the session has moved. A
+    #   batch is all or nothing, so one job speaks for it.
     # @param [Integer] tries The maximum number of tries in draining mode
     # @return [Object] Result of the block passed
     #
@@ -1031,10 +1159,11 @@ class Tuber
     #
     # Callers must not hold the mutex: healing takes it.
     #
-    def _with_retry(retry_interval: nil, init: true, tries: MAX_RETRIES, retransmit: true, &block)
+    def _with_retry(retry_interval: nil, init: true, tries: MAX_RETRIES, retransmit: true, unless_lost: [], &block)
       connect_interval = retry_interval || config.connect_retry_interval || DEFAULT_RETRY_INTERVAL
       connects_left = reconnected_at = nil
       timed_out = false
+      resend = retransmit
       begin
         if _heal_lost_connection(init: init)
           connects_left ||= _connect_tries
@@ -1043,14 +1172,16 @@ class Tuber
         socket = @connection
         yield
       rescue EOFError, Errno::ECONNRESET, Errno::EPIPE,
-        Errno::ECONNREFUSED, *TIMEOUT_ERRORS => ex
+        Errno::ECONNREFUSED, SessionTaken, *TIMEOUT_ERRORS => ex
         timeout = TIMEOUT_ERRORS.any? { |klass| ex.is_a?(klass) }
-        quick = retransmit && !timeout && reconnected_at && _now - reconnected_at < QUICK_DROP
+        quick = resend && !timeout && reconnected_at && _now - reconnected_at < QUICK_DROP
         connects_left = _connect_tries unless quick
         left = _replace_socket(socket, init: init, tries: connects_left, retry_interval: connect_interval,
                                spent_by: quick ? ex : nil)
         connects_left = left if left
-        raise ex unless retransmit
+        # A command answered SESSION_TAKEN wasn't run.
+        resend = retransmit || ex.is_a?(SessionTaken) || @session&.holds?(unless_lost)
+        raise ex unless resend
         if timeout
           raise ex if timed_out
           timed_out = true
@@ -1081,6 +1212,7 @@ class Tuber
     #   block, nil for no limit (see #_read_timeout_for)
     def _write(data, read_timeout: config.read_timeout)
       connection.timeout = config.write_timeout if IO_TIMEOUTS
+      @session&.waiting = true # until #_read_line has the reply
       connection.write(data)
       connection.timeout = read_timeout if IO_TIMEOUTS
     end
@@ -1307,7 +1439,7 @@ class Tuber
           establish_connection
           break if @closed
 
-          _initialize_tubes if init
+          _restore_state(init)
           return tries
         rescue UnexpectedResponse, NotConnected
           raise # from the replay: not to be tried again

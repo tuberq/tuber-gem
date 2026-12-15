@@ -2,7 +2,7 @@
 
 require 'thread' unless defined?(Mutex)
 
-%w(version configuration errors reply_body http_address connection tube job stats schedules cons rates capacity).each do |f|
+%w(version configuration errors reply_body http_address session connection tube job stats schedules cons rates capacity).each do |f|
   require "tuber/#{f}"
 end
 
@@ -17,6 +17,13 @@ class Tuber
   # @param [String] address in the form "host:port", "unix:path" for a server
   #   listening on a Unix socket, or "http://host" or "https://host" for
   #   tuber's --http-port or a proxy in front of it
+  # @param [Boolean, String, nil] session Whether to keep the jobs it has
+  #   reserved when its connection drops or tuber restarts, rather than have
+  #   them go back to the queue and run twice (Tuber after 0.30.0). nil for
+  #   the configured default (see Tuber::Configuration#sessions), which is
+  #   to. A name, such as "worker-1", lets a worker that was killed and started
+  #   again under it give its old jobs back at once: only one client may use
+  #   it at a time. Without a name the session has a random ID.
   # @example
   #   Tuber.new('127.0.0.1:11300')
   #   Tuber.new('unix:/run/tuber.sock')
@@ -27,8 +34,8 @@ class Tuber
   #   @b.connection.host # => '127.0.0.1'
   #   @b.connection.port # => '11300'
   #
-  def initialize(address=nil)
-    @connection =  Connection.new(address)
+  def initialize(address=nil, session: nil)
+    @connection =  Connection.new(address, session: session)
   end
 
   # Returns Tuber::Tubes object for accessing tube related functions.
