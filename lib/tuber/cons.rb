@@ -119,7 +119,7 @@ class Tuber
     #
     # Its fields: +key+; +limit+, the limit in force, and +limit_set+, true
     # when that was set on the key, false when it comes from its jobs' `:N`;
-    # +reserved+, its reserved jobs, which Tuber up to 0.31.0 calls +running+;
+    # +reserved+, its reserved jobs, which Tuber up to 0.30.0 calls +running+;
     # and +ready+, its ready jobs in any tube.
     #
     # @param [String] key The `con:` key

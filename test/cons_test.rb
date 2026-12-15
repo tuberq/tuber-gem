@@ -287,7 +287,7 @@ describe Tuber::Cons do
       assert_equal [3, false, 0, 1], [stats.limit, stats.limit_set, stats.reserved, stats.ready]
     end
 
-    it "counts the key's reserved jobs, under Tuber 0.31.0's name for them or the one after" do
+    it "counts the key's reserved jobs, under Tuber 0.30.0's name for them or 0.31.0's" do
       @mocked = true
       %w[running reserved].each do |name|
         @beanstalk.connection.expects(:transmit).with("stats-con shopify")
