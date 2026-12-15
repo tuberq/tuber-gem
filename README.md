@@ -441,7 +441,7 @@ rescue Net::ReadTimeout => error
 end
 
 @tube.peek(:buried).stats.bury_reason  # => "Net::ReadTimeout"
-@tube.peek(:buried).stats.buried_at    # => "2026-12-15T14:03:11.482019Z"
+@tube.peek(:buried).stats.buried_at    # => 2026-12-15 14:03:11.482019 UTC
 ```
 
 Tuber gives a reason for the jobs it buries itself: `timeout` or `disconnect`
@@ -470,6 +470,48 @@ across reconnects.
 
 @tuber.tubes['some-tube'].kick(3)  # kick 3 buried jobs back to ready
 ```
+
+#### Listing buried jobs, and retrying some (after Tuber 0.30.0)
+
+`list_buried` says which of a tube's jobs are buried, since when and what for,
+the longest buried first:
+
+```ruby
+@tube.list_buried.map(&:bury_reason).tally  # => {"Net::ReadTimeout"=>41, "KeyError"=>3}
+
+job = @tube.list_buried(reason: KeyError).first
+job.id         # => 42
+job.buried_at  # => 2026-12-15 14:03:11.482019 UTC
+job.releases   # => 2, and the rest of a job's stats
+@tuber.jobs.find(job.id).body
+```
+
+`reason:` takes what `bury` does, and has to match whole. `after:` lists only jobs
+buried after a time, such as a deploy. Once the `KeyError` is fixed, retry those
+and leave the rest buried:
+
+```ruby
+@tube.kick_buried(1000, reason: KeyError)  # => 3, how many were kicked
+```
+
+A list is at most 1000 jobs, or `limit:` if that's less. To go through more, ask
+for those after the last one, until there are none:
+
+```ruby
+page = @tube.list_buried
+until page.empty?
+  page.each { |job| puts job.id }
+  page = @tube.list_buried(after: page.last.buried_at)
+end
+```
+
+`kick_buried` without a reason kicks the longest buried, and unlike `kick` it
+never kicks delayed jobs. If the connection drops before its answer comes back
+it raises, as `kick` does, since jobs may have been kicked already.
+
+`@tuber.jobs.list_reserved` lists the jobs this connection has reserved, with
+each one's `time_left`. Beanstalkd and older Tubers raise
+`Tuber::UnknownCommandError` for all three.
 
 #### Automatic processing
 

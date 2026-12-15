@@ -57,7 +57,40 @@ describe Tuber::ReplyBody do
     end
   end
 
+  describe "for list-jobs and list-reserved" do
+    def jobs(command, body)
+      Tuber::ReplyBody.jobs(Tuber::ReplyBody.parse(command, body))
+    end
+
+    it "reads each line as a job's id and stats" do
+      first, second = jobs("list-jobs emails buried", <<~BODY)
+        ---
+        - 42 tube=emails pri=100 age=9120 buried-at=2026-12-15T14:03:11.482019553Z bury-reason=Net::ReadTimeout releases=2
+        - 57 tube=123 pri=100 age=8800 buried-at=2026-12-15T14:05:40Z bury-reason=500 group=2026-12-09 new-field=x
+      BODY
+
+      assert_equal [42, "emails", 100, 2], [first.id, first.tube, first.pri, first.releases]
+      assert_equal "Net::ReadTimeout", first.bury_reason
+      assert_equal Time.utc(2026, 12, 15, 14, 3, 11 + Rational(482_019_553, 1_000_000_000)), first.buried_at
+      assert_equal ["123", "500", "2026-12-09", "x"],
+                   [second.tube, second.bury_reason, second.group, second.new_field]
+      assert_nil second.concurrency_key
+    end
+
+    it "reads none as an empty list" do
+      assert_equal [], jobs("list-jobs emails buried", "---\n")
+      assert_equal [], jobs("list-reserved", "---\n")
+    end
+  end # list-jobs and list-reserved
+
   describe "for stats-job" do
+    it "reads buried-at as a Time, and anything else there as it came" do
+      { '"2026-12-15T14:03:11.5Z"' => Time.utc(2026, 12, 15, 14, 3, 11.5), '""' => nil, '"soon"' => "soon" }.each do |sent, read|
+        read.nil? ? assert_nil(parse("stats-job 1", "---\nburied-at: #{sent}\n")["buried-at"]) :
+                    assert_equal(read, parse("stats-job 1", "---\nburied-at: #{sent}\n")["buried-at"])
+      end
+    end
+
     # tuber up to 0.17 sends the keys bare.
     before do
       @stats = parse("stats-job 42", <<~BODY)

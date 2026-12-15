@@ -210,6 +210,15 @@ describe 'sessions' do
       assert_raises(Tuber::NotFoundError) { state(job) }
     end
 
+    it "raises for a kick_buried that may have got in, and doesn't kick twice" do
+      3.times { @tube.put 'bad' }
+      mine = worker
+      3.times { mine.tubes.reserve(2).bury }
+      proxy.lose_reply_to('kick-buried')
+      assert_raises(*LOST) { mine.tubes[@tube.name].kick_buried(1) }
+      assert_equal 2, @tube.stats.current_jobs_buried
+    end
+
     it "raises for a bury or release that may have got in, as without a session" do
       %w[bury release].each do |verb|
         @tube.put 'held'

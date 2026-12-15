@@ -160,14 +160,7 @@ class Tuber
     def self.stat_value(key, value)
       return value.to_i if value.match?(/\A\d+\z/)
 
-      text = ReplyBody.text(value)
-      return text unless text && TIME_STATS.include?(key)
-
-      begin
-        Time.iso8601(text)
-      rescue ArgumentError
-        text # not as tuber writes one now; better raw than an error
-      end
+      TIME_STATS.include?(key) ? ReplyBody.time(value) : ReplyBody.text(value)
     end
 
     # Collects the entries of one sync. Nothing is sent until the block ends,

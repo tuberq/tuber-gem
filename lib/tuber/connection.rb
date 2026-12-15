@@ -82,7 +82,8 @@ class Tuber
     # asked: one that still has the job reserved for this client never ran a
     # command that would have ended that, and it's sent again (see
     # #_with_retry).
-    NON_IDEMPOTENT_COMMANDS = %w[put put-batch delete delete-batch release bury touch touch-all kick kick-job].freeze
+    NON_IDEMPOTENT_COMMANDS = %w[put put-batch delete delete-batch release bury touch touch-all
+                                 kick kick-job kick-buried].freeze
 
     # Commands answered with RESERVED lines. Before a socket's first one the
     # connection asks for the job's stats on them (see #_ask_for_reserve_meta).

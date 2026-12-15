@@ -183,6 +183,24 @@ class Tuber
       raise ArgumentError, "invalid #{name}: #{value.inspect}: a whole number from 0 to #{MAX_NUMBER}"
     end
 
+    # A time as tuber takes one, to the nanosecond it keeps: a page of
+    # #list_buried goes on from the exact time the last one ended at.
+    #
+    # @param [Symbol] name The option, for the error message
+    # @param [Time, DateTime, Date, String] value A String in ISO 8601
+    # @return [String]
+    # @raise [ArgumentError] It isn't a time
+    # @api private
+    def self.time(name, value)
+      time = value.is_a?(String) ? Time.iso8601(value) : value
+      time = time.to_time if !time.is_a?(Time) && time.respond_to?(:to_time)
+      raise ArgumentError unless time.is_a?(Time)
+
+      time.getutc.iso8601(9)
+    rescue ArgumentError
+      raise ArgumentError, "invalid #{name}: #{value.inspect}: a Time, or one in ISO 8601"
+    end
+
     # A key, checked against KEY and MAX_KEY_BYTES.
     #
     # @return [String]
@@ -273,6 +291,60 @@ class Tuber
     # @api public
     def kick(bounds=1)
       safe_use { transmit("kick #{bounds}") }
+    end
+
+    # Kicks buried jobs back to ready, the longest buried first, and with a
+    # +:reason+ only those buried for it. Unlike #kick it never kicks delayed
+    # jobs. (Tuber after 0.30.0.)
+    #
+    # @param [Integer] count The most jobs to kick
+    # @param [Exception, Class, String] reason As given to Tuber::Job#bury,
+    #   and matched whole
+    # @return [Integer] Number of jobs kicked
+    # @raise [Tuber::UnknownCommandError] The server has no kick-buried
+    # @raise [ArgumentError] A count or reason tuber would refuse
+    # @example
+    #   @tube.kick_buried(1000, reason: KeyError) # => 12
+    #
+    # @api public
+    def kick_buried(count = 1, reason: nil)
+      command = "kick-buried #{name} #{Tube.number(:count, count)}"
+      command += " reason=#{Job.reason(reason)}" if reason
+      transmit(command)[:id].to_i
+    end
+
+    # Lists buried jobs, the longest buried first, which is the order they're
+    # kicked in. (Tuber after 0.30.0.)
+    #
+    # Each has the stats Tuber::Job#reserve_stats has, with its +id+,
+    # +buried_at+ (a Time) and +bury_reason+ (nil for none). Not its body,
+    # which <tt>client.jobs.find(id)</tt> gives.
+    #
+    # It's one page: up to 1000 jobs, the server's most. For the next, give
+    # the last one's +buried_at+ as +after+, until a page is empty. Jobs can be
+    # kicked or deleted between pages.
+    #
+    # @param [Integer] limit The most jobs to list, 1 to 1000 (default 1000)
+    # @param [Time, String] after List only jobs buried after this
+    # @param [Exception, Class, String] reason List only jobs buried for this,
+    #   as given to Tuber::Job#bury, and matched whole
+    # @return [Array<Tuber::StatStruct>] Empty if there are none, or no such tube
+    # @raise [Tuber::UnknownCommandError] The server has no list-jobs
+    # @raise [Tuber::BadFormatError] The limit is 0 or over the server's most
+    # @raise [ArgumentError] An option that isn't of its kind
+    # @example
+    #   @tube.list_buried.map(&:bury_reason).tally
+    #     # => {"Net::ReadTimeout"=>41, "KeyError"=>3}
+    #   @tube.list_buried(after: deployed_at, reason: KeyError).map(&:id)
+    #     # => [42, 57]
+    #
+    # @api public
+    def list_buried(limit: nil, after: nil, reason: nil)
+      command = "list-jobs #{name} buried"
+      command += " limit=#{Tube.number(:limit, limit)}" if limit
+      command += " after=#{Tube.time(:after, after)}" if after
+      command += " reason=#{Job.reason(reason)}" if reason
+      ReplyBody.jobs(transmit(command)[:body])
     end
 
     # Returns related stats for this tube.
