@@ -673,7 +673,7 @@ that isn't the one given, nothing changes and `applied?` is false. `nil` there
 expects no limit set, and 0 a paused key.
 
 `tuber.cons.stats("shopify")` shows the key's limit and whether it's set, and its
-running and ready jobs; `tuber.cons.list` lists the keys with a limit set.
+reserved and ready jobs; `tuber.cons.list` lists the keys with a limit set.
 
 To limit how often a key's jobs start, see [Rate Keys](#rate-keys-tuber-0240).
 

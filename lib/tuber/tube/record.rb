@@ -4,6 +4,12 @@ class Tuber
   # Beanstalk tube which contains jobs which can be inserted, reserved, et al.
   class Tube
 
+    # What Tuber up to 0.31.0 calls some of #stats, and their names after it.
+    RENAMED_STATS = %w[ready reserved delayed buried deleted].to_h do |state|
+      ["total_idp_dedups_#{state}", "total_deduped_#{state}"]
+    end.freeze
+    private_constant :RENAMED_STATS
+
     # @!attribute name
     #   @return [String] name of the tube
     # @!attribute client
@@ -357,6 +363,10 @@ class Tuber
     # each kind of job and its share of them; and +time_reserved_recent+
     # counts the recent times. An older server sends none, so each is nil.
     #
+    # +total_deduped_ready+, +_reserved+, +_delayed+, +_buried+ and +_deleted+
+    # count the puts that queued nothing because a job had their `idp:` key, by
+    # that job's state. Tuber up to 0.31.0 calls them +total_idp_dedups_*+.
+    #
     # @return [Tuber::StatStruct] Struct of tube related values
     # @example
     #  @tube.stats.current_jobs_delayed  # => 24
@@ -367,7 +377,7 @@ class Tuber
     # @api public
     def stats
       res = transmit("stats-tube #{name}")
-      StatStruct.from_hash(res[:body])
+      StatStruct.from_hash(res[:body], RENAMED_STATS)
     end
 
     # What an `idp:` key names in this tube, without putting a job to find

@@ -119,7 +119,8 @@ class Tuber
     #
     # Its fields: +key+; +limit+, the limit in force, and +limit_set+, true
     # when that was set on the key, false when it comes from its jobs' `:N`;
-    # +running+, its reserved jobs; and +ready+, its ready jobs in any tube.
+    # +reserved+, its reserved jobs, which Tuber up to 0.31.0 calls +running+;
+    # and +ready+, its ready jobs in any tube.
     #
     # @param [String] key The `con:` key
     # @return [Tuber::StatStruct, nil] nil for a key with no limit set and no
@@ -130,10 +131,11 @@ class Tuber
     # @example
     #   stats = tuber.cons.stats("shopify")
     #   stats.limit    # => 4
-    #   stats.running  # => 3
+    #   stats.reserved # => 3
     # @api public
     def stats(key)
-      StatStruct.from_hash(client.connection.transmit("stats-con #{Tube.key(:con, key)}")[:body])
+      StatStruct.from_hash(client.connection.transmit("stats-con #{Tube.key(:con, key)}")[:body],
+                           { 'running' => 'reserved' })
     rescue Tuber::NotFoundError
       nil
     end

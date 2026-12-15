@@ -17,6 +17,13 @@ describe Tuber::StatStruct do
       assert_equal 'foo', @struct.baz
       assert_equal 'demo', @struct.under_score
     end
+
+    it "gives a renamed stat its new name, whichever the server sent" do
+      [{ 'jobs-old' => 3, 'ready' => 1 }, { 'jobs-new' => 3, 'ready' => 1 }].each do |sent|
+        stats = Tuber::StatStruct.from_hash(sent, { 'jobs_old' => 'jobs_new' })
+        assert_equal({ 'jobs_new' => 3, 'ready' => 1 }, stats.to_h)
+      end
+    end
   end # from_hash
 
   describe "for [] access" do
