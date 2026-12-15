@@ -6,14 +6,20 @@ class Tuber
     # Convert a stats hash into a struct.
     #
     # @param [Hash{String => String}] hash Hash Stats hash to convert to struct
+    # @param [Hash{String => String}] renamed Underscored names that older
+    #   servers give some of the stats, each with the name it has now. The
+    #   struct has the one it has now, whichever the server sent.
     # @return [Tuber::StatStruct, nil] Stats struct from hash
     # @example
     #   s = StatStruct.from_hash(:foo => "bar")
     #   s.foo # => 'bar'
     #
-    def self.from_hash(hash)
+    def self.from_hash(hash, renamed = {})
       return unless hash.is_a?(Hash)
-      underscore_hash = hash.inject({}) { |r, (k, v)| r[k.to_s.gsub(/-/, '_')] = v; r }
+      underscore_hash = hash.to_h do |k, v|
+        name = k.to_s.gsub(/-/, '_')
+        [renamed.fetch(name, name), v]
+      end
       self.new(underscore_hash)
     end
 

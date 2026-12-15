@@ -4,6 +4,10 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+* **`tuber.cons.stats(key).running` is now `reserved`**, the name Tuber gives it after 0.31.0, and `tube.stats` has `total_deduped_ready`, `_reserved`, `_delayed`, `_buried` and `_deleted` in place of `total_idp_dedups_ready` and the rest. The gem uses the new names with older Tubers too. The old ones are now nil, not an error, so look for them before updating. An earlier gem passes on whichever names the server sends.
+
 ## 0.19.0 (December 15 2026)
 
 For Tuber 0.30.0 and the one after: connecting over HTTP, so that a proxy such

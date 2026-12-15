@@ -284,7 +284,27 @@ describe Tuber::Cons do
       @beanstalk.tubes.find(@tube_name).put "work", con: [key, 3]
       stats = @cons.stats(key)
       assert_equal key, stats.key, "a key of digits stays text"
-      assert_equal [3, false, 0, 1], [stats.limit, stats.limit_set, stats.running, stats.ready]
+      assert_equal [3, false, 0, 1], [stats.limit, stats.limit_set, stats.reserved, stats.ready]
+    end
+
+    it "counts the key's reserved jobs, under Tuber 0.31.0's name for them or the one after" do
+      @mocked = true
+      %w[running reserved].each do |name|
+        @beanstalk.connection.expects(:transmit).with("stats-con shopify")
+          .returns({ status: 'OK', body: { 'key' => 'shopify', name => 3, 'ready' => 2 } })
+        stats = @cons.stats("shopify")
+        assert_equal [3, 2], [stats.reserved, stats.ready], name
+      end
+    end
+
+    it "counts a job that's reserved" do
+      tube = @beanstalk.tubes.find(@tube_name)
+      2.times { tube.put "work", con: [@key, 3] }
+      @beanstalk.tubes.watch!(@tube_name)
+      job = @beanstalk.tubes.reserve(1)
+      stats = @cons.stats(@key)
+      assert_equal [1, 1], [stats.reserved, stats.ready]
+      job.delete
     end
 
     it "is nil for a key with no limit set and no jobs" do

@@ -282,6 +282,18 @@ describe Tuber::Tube do
     end
   end # stats
 
+  describe "for #stats of duplicate puts" do
+    it "counts them by the state of the job they matched" do
+      require_tuber!
+      tube = @beanstalk.tubes.find("dups-#{rand(10**9)}")
+      3.times { tube.put "once", idp: "once" }
+      stats = tube.stats
+      assert_equal [2, 0], [stats.total_deduped_ready, stats.total_deduped_buried]
+      refute_includes stats.keys, 'total_idp_dedups_ready'
+      tube.clear
+    end
+  end # stats of duplicate puts
+
   describe "for #stats of how long jobs wait and run" do
     before do
       require_tube_times!
