@@ -397,6 +397,140 @@ describe Tuber::Tube do
     end
   end # kick
 
+  describe "for #list_buried and #kick_buried" do
+    before do
+      require_bury_reasons! # they came together
+      @bad = @beanstalk.tubes["gemtest.buried.#{rand(1 << 30)}"]
+    end
+
+    after { @bad.flush if @bad }
+
+    # Buries a job for each reason, in order. Returns the jobs' ids.
+    def bury_for(*reasons)
+      reasons.map do |reason|
+        @bad.put reason.to_s
+        job = @bad.reserve(2)
+        job.bury(reason ? { reason: reason } : {})
+        job.id.to_i
+      end
+    end
+
+    it "lists buried jobs with their stats, the longest buried first" do
+      started = Time.now - 1
+      ids = bury_for('KeyError', nil)
+      @bad.put 'ready, so not listed'
+
+      first, second = @bad.list_buried
+
+      assert_equal ids, [first.id, second.id]
+      assert_equal ['KeyError', nil], [first.bury_reason, second.bury_reason]
+      assert_equal [@bad.name, 1, 1], [first.tube, first.buries, first.reserves]
+      assert_kind_of Time, first.buried_at
+      assert first.buried_at > started && first.buried_at < second.buried_at
+      assert_equal first.buried_at, @beanstalk.jobs.find(first.id).stats.buried_at
+    end
+
+    it "lists those buried for a reason, given as to a bury" do
+      ids = bury_for(KeyError.new('x'), 'exit-1', '500', KeyError)
+      [KeyError, KeyError.new('y'), 'KeyError', :KeyError].each do |reason|
+        assert_equal [ids[0], ids[3]], @bad.list_buried(reason: reason).map(&:id)
+      end
+      assert_equal ['500'], @bad.list_buried(reason: 500).map(&:bury_reason) # not a number
+      assert_equal [], @bad.list_buried(reason: 'Key')
+    end
+
+    it "pages by the last one's buried_at, missing and repeating none" do
+      ids = bury_for(*Array.new(7, 'x'))
+      seen = []
+      page = @bad.list_buried(limit: 3)
+      until page.empty?
+        assert_operator page.size, :<=, 3
+        seen.concat(page.map(&:id))
+        @beanstalk.jobs.find(page.last.id).delete # the place holds without it
+        page = @bad.list_buried(limit: 3, after: page.last.buried_at)
+      end
+      assert_equal ids, seen
+    end
+
+    it "takes after as a Time, in any zone, or a String" do
+      bury_for('x')
+      at = @bad.list_buried.first.buried_at
+      [at, at.getlocal('+11:00'), at.iso8601(9), at.to_datetime].each do |after|
+        assert_equal [], @bad.list_buried(after: after), after.inspect
+      end
+      [at - Rational(1, 1_000_000_000), (at - 1).iso8601].each do |after|
+        assert_equal 1, @bad.list_buried(after: after).size, after.inspect
+      end
+    end
+
+    it "lists and kicks none in a tube that isn't there" do
+      nowhere = @beanstalk.tubes["gemtest.nowhere.#{rand(1 << 30)}"]
+      assert_equal [], nowhere.list_buried
+      assert_equal 0, nowhere.kick_buried(5)
+    end
+
+    it "kicks those buried for a reason and leaves the rest" do
+      ids = bury_for('KeyError', 'exit-1', 'KeyError', 'KeyError')
+      assert_equal 2, @bad.kick_buried(2, reason: KeyError)
+      assert_equal [ids[1], ids[3]], @bad.list_buried.map(&:id)
+      assert_equal 2, @bad.stats.current_jobs_ready
+    end
+
+    it "kicks the longest buried, one unless told, and no delayed job" do
+      ids = bury_for('a', nil, 'b')
+      @bad.put 'later', delay: 60
+      assert_equal 1, @bad.kick_buried
+      assert_equal ids.drop(1), @bad.list_buried.map(&:id)
+      assert_equal 2, @bad.kick_buried(10)
+      assert_equal 1, @bad.stats.current_jobs_delayed
+    end
+
+    it "raises for an option tuber would refuse, sending nothing" do
+      @bad.client.connection.expects(:transmit).never
+      assert_raises(ArgumentError) { @bad.list_buried(reason: "a message") }
+      assert_raises(ArgumentError) { @bad.list_buried(limit: "1\r\nkick 5") }
+      ["yesterday", 5, "2026-12-15T14:00:00Z\r\nkick 5"].each do |after|
+        assert_raises(ArgumentError) { @bad.list_buried(after: after) }
+      end
+      assert_raises(ArgumentError) { @bad.kick_buried(-1) }
+      assert_raises(ArgumentError) { @bad.kick_buried(1, reason: "a message") }
+      @bad.client.connection.unstub(:transmit)
+    end
+  end # list_buried and kick_buried
+
+  describe "for what #list_buried and #kick_buried send" do
+    it "gives back a page's last time to the nanosecond, or its last job would be listed again" do
+      line = "42 tube=#{@tube.name} buried-at=2026-12-15T14:03:11.482019553Z"
+      connection = @beanstalk.connection
+      connection.expects(:transmit).with { |command, *| command == "list-jobs #{@tube.name} buried limit=1" }
+                .returns(status: "OK", body: [line])
+      last = @tube.list_buried(limit: 1).last
+
+      connection.expects(:transmit).with { |command, *|
+        command == "list-jobs #{@tube.name} buried limit=1 after=2026-12-15T14:03:11.482019553Z reason=KeyError"
+      }.returns(status: "OK", body: [])
+      assert_equal [], @tube.list_buried(limit: 1, after: last.buried_at, reason: KeyError)
+      connection.unstub(:transmit)
+    end
+
+    it "names the tube and the reason to kick" do
+      connection = @beanstalk.connection
+      connection.expects(:transmit).with { |command, *| command == "kick-buried #{@tube.name} 5 reason=KeyError" }
+                .returns(status: "KICKED", id: "3")
+      assert_equal 3, @tube.kick_buried(5, reason: KeyError.new("x"))
+      connection.unstub(:transmit)
+    end
+  end
+
+  describe "for #list_buried and #kick_buried on a server without them" do
+    it "raises UnknownCommandError" do
+      skip "the server has them" if bury_reasons?
+      assert_raises(Tuber::UnknownCommandError) { @tube.list_buried }
+      assert_raises(Tuber::UnknownCommandError) { @tube.kick_buried(1, reason: KeyError) }
+      assert_raises(Tuber::UnknownCommandError) { @beanstalk.jobs.list_reserved }
+    end
+  end
+
   describe "for #clear" do
     @time = Time.now.to_i
     before do

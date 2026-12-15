@@ -84,6 +84,24 @@ class Tuber
       transmit("touch-all")[:id].to_i
     end
 
+    # Lists the jobs this connection has reserved, whatever their tubes: a job
+    # that isn't there is no longer its own, most often as its ttr ran out.
+    # (Tuber after 0.30.0.)
+    #
+    # Each has the stats Tuber::Job#reserve_stats has, with its +id+,
+    # +time_reserved+ and +time_left+.
+    #
+    # @return [Array<Tuber::StatStruct>]
+    # @raise [Tuber::UnknownCommandError] The server has no list-reserved
+    # @example
+    #   @tuber.jobs.list_reserved.map { |job| [job.id, job.time_left] }
+    #     # => [[42, 118], [43, 5]]
+    #
+    # @api public
+    def list_reserved
+      ReplyBody.jobs(transmit('list-reserved')[:body])
+    end
+
     # Register a processor to handle beanstalkd job on particular tube.
     #
     # @param [String] tube_name Tube name

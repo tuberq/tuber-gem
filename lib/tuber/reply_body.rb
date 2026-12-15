@@ -1,10 +1,13 @@
 # frozen_string_literal: true
 
+require 'time'
+
 class Tuber
   # Reads the body of an OK reply. Every one the server sends is flat YAML:
   # `key: value` lines (stats, stats-job, stats-tube, stats-group, stats-con,
   # stats-rate, stats-idp) or `- item` lines (list-tubes, list-tubes-watched,
-  # list-cons, list-rates, list-groups), after a `---` line. A few of
+  # list-cons, list-rates, list-groups, list-jobs, list-reserved), after a
+  # `---` line. A few of
   # stats-tube's values, from tuber 0.25.0, are maps of numbers, such as
   # `{0.5: 9, 30: 38}`. Also reads the `key=value` words tuber puts on a
   # RESERVED line (see .reserve_fields) and a con-set or rate-set reply (see
@@ -24,13 +27,17 @@ class Tuber
     # stats.
     TEXT_FIELDS = {
       'stats' => %w[id name hostname os platform version].freeze,
-      'stats-job' => %w[tube state idempotency-key group after-group concurrency-key rate-key].freeze,
+      'stats-job' => %w[tube state idempotency-key group after-group concurrency-key rate-key
+                       bury-reason].freeze,
       'stats-tube' => %w[name].freeze,
       'stats-group' => %w[name].freeze,
       'stats-con' => %w[key].freeze,
       'stats-rate' => %w[key].freeze,
       'stats-idp' => %w[tube key state].freeze,
     }.freeze
+
+    # Fields that are times, whichever reply they're in.
+    TIME_FIELDS = %w[buried-at].freeze
 
     INTEGER = /\A-?\d+\z/
     FLOAT = /\A-?\d+\.\d+\z/
@@ -60,7 +67,7 @@ class Tuber
         elsif line.include?(':')
           key, raw = line.split(':', 2)
           raw = raw.strip
-          (fields ||= {})[key] = text_fields.include?(key) ? text(raw) : value(raw)
+          (fields ||= {})[key] = field(key, raw, text_fields)
         end
       end
 
@@ -100,9 +107,31 @@ class Tuber
         key, raw = word.split('=', 2)
         next if raw.nil? || key.empty?
 
-        (fields ||= {})[key] = text_fields.include?(key) ? text(raw) : value(raw)
+        (fields ||= {})[key] = field(key, raw, text_fields)
       end
       fields
+    end
+
+    # Reads list-jobs' and list-reserved's lines: a job's id, then its stats
+    # as reserve-meta's `key=value` words.
+    #
+    # @param [Array<String>] items The lines, as .parse returns them
+    # @return [Array<Tuber::StatStruct>]
+    # @example
+    #   ReplyBody.jobs(["42 tube=fetch pri=100"]).first.pri # => 100
+    def self.jobs(items)
+      items.map do |item|
+        id, *words = item.split(' ')
+        StatStruct.from_hash({ 'id' => value(id) }.merge(reserve_fields(words) || {}))
+      end
+    end
+
+    # A field's value, by its key where that says what it is.
+    def self.field(key, raw, text_fields)
+      if text_fields.include?(key) then text(raw)
+      elsif TIME_FIELDS.include?(key) then time(raw)
+      else value(raw)
+      end
     end
 
     # One `key: value` value, by how the server writes it. A map of numbers
@@ -134,6 +163,18 @@ class Tuber
         value = value[1..-2].gsub(/\\(["\\])/) { $1 }
       end
       value.empty? ? nil : value
+    end
+
+    # A time in RFC 3339, quoted or not, to the nanosecond if it was sent so.
+    # It's left as text if it isn't one: better raw than an error.
+    #
+    # @param [String] value The value as sent, without surrounding spaces
+    # @return [Time, String, nil] nil for an empty one
+    def self.time(value)
+      value = text(value)
+      value && Time.iso8601(value)
+    rescue ArgumentError
+      value
     end
   end
 end

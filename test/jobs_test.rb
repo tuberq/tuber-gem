@@ -39,6 +39,30 @@ describe Tuber::Jobs do
     end
   end # find
 
+  describe "for #list_reserved" do
+    it "lists the jobs this connection has reserved, and no other's" do
+      require_bury_reasons! # they came together
+      other = Tuber.new(tuber_address)
+      tube = @beanstalk.tubes["gemtest.held.#{rand(1 << 30)}"]
+      assert_equal [], @beanstalk.jobs.list_reserved
+
+      3.times { |i| tube.put "held #{i}", ttr: 30 }
+      jobs = Array.new(2) { tube.reserve(2) }
+      other.tubes[tube.name].reserve(2)
+
+      held = @beanstalk.jobs.list_reserved
+      assert_equal jobs.map { |job| job.id.to_i }.sort, held.map(&:id).sort
+      assert_equal [tube.name], held.map(&:tube).uniq
+      assert_includes 25..30, held.first.time_left
+
+      jobs.each(&:delete)
+      assert_equal [], @beanstalk.jobs.list_reserved
+    ensure
+      other.close if other
+      tube.flush if tube && bury_reasons?
+    end
+  end # list_reserved
+
   describe "for #touch_all" do
     before do
       require_tuber!
