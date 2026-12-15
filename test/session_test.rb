@@ -142,6 +142,7 @@ describe 'sessions' do
     end
 
     it "keeps it when the server is away for longer than the reconnect tries" do
+      Tuber.configuration.wait_for_server = false # so that they run out
       @tube.put 'held'
       client = worker
       job = client.tubes.reserve(2)
@@ -150,6 +151,8 @@ describe 'sessions' do
       assert_raises(Tuber::NotConnected) { job.delete }
       proxy.start
       assert_equal 'DELETED', job.delete[:status]
+    ensure
+      Tuber.configuration.wait_for_server = true
     end
 
     it "keeps its con: key, so no other of the key's jobs starts" do
@@ -227,8 +230,9 @@ describe 'sessions' do
         sleep 1
       end
 
-      assert_equal 1, @logged.size, @logged.inspect
-      assert_match(/lost job #{short.id}, /, @logged.first)
+      lost = @logged.grep(/lost/)
+      assert_equal 1, lost.size, @logged.inspect
+      assert_match(/lost job #{short.id}, /, lost.first)
       assert_equal %w[ready reserved], [state(short), state(long)]
       assert_equal 'DELETED', long.delete[:status]
     end

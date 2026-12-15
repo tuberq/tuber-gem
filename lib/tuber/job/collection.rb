@@ -311,9 +311,7 @@ class Tuber
     end
 
     def log_warning(message)
-      message = "[tuber] #{message}"
-      logger = Tuber.configuration.logger
-      logger ? logger.warn(message) : warn(message)
+      Tuber.configuration.log(message)
     end
 
     def monotonic_now

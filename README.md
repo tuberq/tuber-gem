@@ -79,6 +79,9 @@ Tuber.configure do |config|
   # config.logger              = nil
   # config.connect_retries        = 0
   # config.connect_retry_interval = 1
+  # config.wait_for_server        = true
+  # config.on_outage              = nil
+  # config.outage_after           = 30
 end
 ```
 
@@ -170,9 +173,13 @@ re-sent too.
 That healing gets three connect attempts a second apart. A connection that
 drops before its tube state is back, or within seconds of the command being
 sent again, counts as one of them, as a refused one does: a Docker port forward
-takes connections and drops them while its container restarts. A server restart
-typically takes longer than three seconds, so give the client a budget that
-outlasts it:
+takes connections and drops them while its container restarts.
+
+**A worker has no such limit**: what it does with jobs waits for the server for as
+long as it's away. See [Workers wait for the server](#workers-wait-for-the-server).
+
+For everything else a server restart typically takes longer than three seconds,
+so give the client a budget that outlasts it:
 
 ```ruby
 Tuber.configure do |config|
@@ -195,8 +202,8 @@ is left half-open. TCP keepalive (on by default) probes an idle connection after
 seconds with the defaults) and the connection heals as above: the `reserve` is
 re-sent on a fresh socket, and the caller never sees the error.
 
-If the server is still down when those attempts run out, the command raises
-`Tuber::NotConnected`, naming why the last connect failed. The connection isn't
+If the server is still down when those attempts run out, a command that doesn't
+wait raises `Tuber::NotConnected`, naming why the last connect failed. The connection isn't
 given up on: each later command first makes one connect attempt, so commands
 fail fast while the server is down, and the first one after it is back
 reconnects, replays the tube state and goes ahead. A loop that rescues
@@ -208,7 +215,7 @@ heal the client you have rather than building a new one:
 
 ```ruby
 begin
-  job = @tuber.tubes.reserve
+  @tube.put 'job'
 rescue Tuber::NotConnected
   @tuber.reconnect!   # watched tubes, their weights, the used tube and the
   retry               # reserve mode all come back with it
@@ -226,6 +233,53 @@ connection, and a plain `reserve` is in progress until a job arrives, so it
 won't free a worker blocked in one. Keepalive does that: a `reserve` on a server
 that vanished fails after about a minute with the defaults.
 
+#### Workers wait for the server
+
+A worker has nothing to do while the server is away, and a job it has finished runs
+again if its `delete` never arrives. So these don't run out of tries:
+
+| Command | Waits |
+|---|---|
+| `reserve` | For as long as it takes |
+| `delete`, `release` or `bury`, and `delete_batch`, of a job this client holds | For as long as it takes, if the server has [kept it](#keeping-jobs-when-the-connection-drops) for this client. Otherwise it raises, as there's nothing to wait for |
+| `reserve` or `reserve_batch` with a timeout | Up to the timeout, then it raises `Tuber::NotConnected`. A loop of them carries on, and can look at its own stop flag between them. (The one that was waiting when the connection dropped has the usual tries) |
+| Anything else, such as a `put` or a new client's first connect | No: it has the tries [above](#surviving-a-server-restart), so a web request doesn't hang |
+
+The tries come after 1, 2, 4 and 8 seconds, and then every 10, starting from
+`connect_retry_interval`. What trying again can't fix, such as an address that
+answers as something other than Tuber, still raises.
+
+- **To stop one that's waiting**, call `@tuber.close` from another thread. It raises
+  `Tuber::NotConnected` within half a second. `jobs.stop!` doesn't end the wait, as it
+  doesn't a `reserve`.
+- **Another thread's command on the same client waits too**, a `put` included, as it
+  does for a `reserve` in progress. Give it a client of its own.
+- **It says so**, once when it can't reach the server and once when it can again, in
+  `config.logger`, or on standard error without one.
+
+To have an error tracker know as well, set `on_outage`. It's called once an outage
+has lasted `outage_after` seconds, so an ordinary restart is none, and again when
+it's over:
+
+```ruby
+Tuber.configure do |config|
+  config.outage_after = 30
+  config.on_outage = lambda do |outage|
+    next if outage.over?   # it lasted outage.seconds
+
+    ErrorTracker.notify(outage.error, queue: outage.address)
+  end
+end
+```
+
+Each client has outages of its own, so ten workers report ten. It's called from the
+thread that's reconnecting, which waits for it, and mustn't use that client. An
+error it raises is logged, and the worker carries on.
+
+`config.wait_for_server = false` turns the waiting off, so that a worker raises
+`Tuber::NotConnected` once its tries are spent, as before. That suits one that should
+exit, for a supervisor to start again.
+
 #### Keeping jobs when the connection drops
 
 After Tuber 0.30.0, a worker keeps the jobs it has reserved when its connection
@@ -242,9 +296,9 @@ work(job)     # the proxy restarts meanwhile
 job.delete    # reconnects, and deletes it. No other worker was given it
 ```
 
-- **The jobs wait until their TTR runs out**, with their `con:` keys, so give the
-  client a [reconnect budget](#surviving-a-server-restart) that outlasts the outage.
-  `touch` works as ever once it's back.
+- **The jobs wait until their TTR runs out**, with their `con:` keys. The client
+  [waits for the server](#workers-wait-for-the-server) to settle them, and `touch`
+  works as ever once it's back.
 - **Over a restart of Tuber** they're kept if it runs with `-b`. Their TTR starts
   again, or 30 seconds if that's longer. After a crash the last `--sync-interval`
   can be lost, a `delete` included, so a job can still run twice then.
@@ -1075,13 +1129,18 @@ Tuber.configure do |config|
   config.connect_retries        = 0
   config.connect_retry_interval = 1
 
+  # See "Workers wait for the server" above.
+  config.wait_for_server        = true
+  config.on_outage              = nil   # called with a Tuber::Outage
+  config.outage_after           = 30    # seconds
+
   # TCP keepalive: notice a server whose host vanished in about
   # idle + interval * count seconds. See "Surviving a server restart".
   config.keepalive           = true
   config.keepalive_idle      = 30
   config.keepalive_interval  = 10
   config.keepalive_count     = 3
-  config.logger              = nil   # where keep_alive's warnings go; nil for standard error
+  config.logger              = nil   # where the gem's warnings go; nil for standard error
 end
 ```
 
