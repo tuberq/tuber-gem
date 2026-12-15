@@ -38,6 +38,9 @@ class Tuber
     # Owners, entry names and tubes follow the server's tube-name rules.
     NAME = Tube::KEY
 
+    # The fields of `stats-schedule` that are times.
+    TIME_STATS = %w[synced-at next-fire next-fire-2 next-fire-3 last-fire].freeze
+
     # @!attribute client
     #   @return [Tuber] returns the client instance
     attr_reader :client
@@ -123,7 +126,7 @@ class Tuber
       yaml = client.connection.transmit_raw("stats-schedule #{owner} #{name}")
       stats = yaml.each_line.with_object({}) do |line, hash|
         key, value = line.chomp.split(': ', 2)
-        hash[key] = Schedules.stat_value(value) if value
+        hash[key] = Schedules.stat_value(key, value) if value
       end
       StatStruct.from_hash(stats)
     rescue Tuber::NotFoundError
@@ -148,22 +151,22 @@ class Tuber
                            "digits and - + / ; . $ _ ( ), not starting with -"
     end
 
-    # Converts one stats-schedule value by how tuber writes it: a quoted value
-    # is a String, `""` meaning none (nil), read as Tuber::ReplyBody reads
-    # one; bare digits are a counter; any other bare value is a time.
+    # Converts one stats-schedule value. A time is known by its key, as tuber
+    # quotes them after 0.30.0 and left them bare before. Any other quoted value
+    # is a String, read as Tuber::ReplyBody reads one, and bare digits are a
+    # counter. `""` means none (nil).
     #
     # @api private
-    def self.stat_value(value)
-      if value.start_with?('"')
-        ReplyBody.text(value)
-      elsif value.match?(/\A\d+\z/)
-        value.to_i
-      else
-        begin
-          Time.iso8601(value)
-        rescue ArgumentError
-          value # a field newer than this gem; better raw than an error
-        end
+    def self.stat_value(key, value)
+      return value.to_i if value.match?(/\A\d+\z/)
+
+      text = ReplyBody.text(value)
+      return text unless text && TIME_STATS.include?(key)
+
+      begin
+        Time.iso8601(text)
+      rescue ArgumentError
+        text # not as tuber writes one now; better raw than an error
       end
     end
 
