@@ -185,6 +185,69 @@ describe 'sessions' do
     end
   end
 
+  describe 'for a connection that drops during a keep_alive' do
+    before do
+      @logged = []
+      logged = @logged
+      logger = Object.new
+      logger.define_singleton_method(:warn) { |message| logged << message }
+      Tuber.configuration.logger = logger
+    end
+
+    after { Tuber.configuration.logger = nil }
+
+    it "keeps the job past its ttr, with nothing from the block to reconnect it" do
+      require_sessions!
+      @tube.put 'held', :ttr => 2
+      client = worker
+      job = client.tubes.reserve(2)
+      client.jobs.keep_alive(:every => 0.4, :max => 60) do
+        sleep 0.6
+        restart_proxy
+        sleep 3
+      end
+
+      assert_equal 'reserved', state(job)
+      assert_equal 0, @beanstalk.jobs.find(job.id).stats.timeouts
+      assert_empty @logged
+      assert_equal 'DELETED', job.delete[:status]
+    end
+
+    it "goes on once the server is back, and says which jobs were lost meanwhile" do
+      require_sessions!
+      @tube.put 'short', :ttr => 1
+      @tube.put 'long', :ttr => 60
+      client = worker
+      short, long = client.tubes.reserve_batch(2, 2).sort_by { |job| job.body == 'short' ? 0 : 1 }
+      client.connection.stubs(:sleep) # between its reconnects
+      client.jobs.keep_alive(:every => 0.3, :max => 60) do
+        proxy.stop
+        sleep 2
+        proxy.start
+        sleep 1
+      end
+
+      assert_equal 1, @logged.size, @logged.inspect
+      assert_match(/lost job #{short.id}, /, @logged.first)
+      assert_equal %w[ready reserved], [state(short), state(long)]
+      assert_equal 'DELETED', long.delete[:status]
+    end
+
+    it "says the job is lost when there's no session to keep it" do
+      @tube.put 'held', :ttr => 60
+      client = worker(session: false)
+      job = client.tubes.reserve(2)
+      client.jobs.keep_alive(:every => 0.2, :max => 60) do
+        restart_proxy
+        sleep 1
+      end
+
+      assert_equal 1, @logged.size, @logged.inspect
+      assert_match(/lost job #{job.id}, /, @logged.first)
+      assert_equal 'ready', state(job)
+    end
+  end
+
   describe 'for a reply that was lost' do
     before { require_sessions! }
 
@@ -203,10 +266,12 @@ describe 'sessions' do
 
     it "knows that a delete got in" do
       @tube.put 'held'
-      job = worker.tubes.reserve(2)
+      client = worker
+      job = client.tubes.reserve(2)
       proxy.lose_reply_to('delete')
       assert_equal 'DELETED', job.delete[:status]
       assert job.settled?
+      assert_empty client.connection.touch_held # not a job it lost
       assert_raises(Tuber::NotFoundError) { state(job) }
     end
 
