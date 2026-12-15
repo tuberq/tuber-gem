@@ -182,6 +182,7 @@ class Tuber
       end
       @address = address || _host_from_env || Tuber.configuration.tuber_url
       @mutex = Mutex.new
+      @tube_lock = Mutex.new
       @closed = false
       # The ids of the jobs the client was given and hasn't settled, so far as
       # it knows: a Hash for its keys. A Session's are those the server says it
@@ -243,6 +244,9 @@ class Tuber
             @held.delete(job_id) if settles # the caller hears it's not its own
             raise
           end
+          # Here, with the reply, so that a reconnect by another thread can't
+          # come between the two and put the old tube back.
+          @tube_used = response[:id] if verb == 'use'
           _remember_reserve_meta(response) if verb == 'reserve-meta'
           _reserved(response[:id]) if reserves
           _settled(job_id) if settles
@@ -254,6 +258,23 @@ class Tuber
 
       @mutex.synchronize { @held.delete(job_id) }
       { status: 'DELETED' }
+    end
+
+    # Runs the block with the used tube kept as the block leaves it: another
+    # thread that wants to use one waits until it ends. A put, peek or kick
+    # goes to whichever tube the connection used last, so each is sent in here
+    # with the `use` before it (see Tuber::Tube#safe_use).
+    #
+    # It's a lock of its own, as #transmit takes the other for each command,
+    # and to reconnect. Take this one first. A thread that has it already goes
+    # straight in.
+    #
+    # @return What the block returns
+    # @api private
+    def hold_tube(&block)
+      return yield if @tube_lock.owned?
+
+      @tube_lock.synchronize(&block)
     end
 
     # Touches every job the client holds, for Tuber::Jobs#keep_alive, and finds

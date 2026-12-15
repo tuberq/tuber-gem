@@ -26,7 +26,6 @@ class Tuber
     def initialize(client, name)
       @client = client
       @name = name.to_s
-      @mutex = Mutex.new
     end
 
     # Delegates transmit to the connection object.
@@ -505,6 +504,8 @@ class Tuber
     end
 
     # Transmits a beanstalk command that requires this tube to be set as used.
+    # Other threads' wait meanwhile, whatever their tube, as all of a client's
+    # share its connection and so its used tube.
     #
     # @param [Proc] block Beanstalk command to transmit.
     # @return [Object] Result of block passed
@@ -513,11 +514,10 @@ class Tuber
     #    # => "Response to kick command"
     #
     def safe_use(&block)
-      @mutex.lock
-      client.tubes.use(self.name)
-      yield
-    ensure
-      @mutex.unlock
+      client.connection.hold_tube do
+        client.tubes.use(self.name)
+        yield
+      end
     end
 
     # Returns configuration options for tuber
