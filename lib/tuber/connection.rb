@@ -195,6 +195,8 @@ class Tuber
       @reserve_meta = true
       @reserve_meta_socket = nil
       @key_defaults = {}
+      @reserves = false # a worker's, once it has sent a reserve
+      @outage = nil
 
       _connect(tries: config.connect_retries.to_i + 1,
                retry_interval: config.connect_retry_interval)
@@ -226,7 +228,8 @@ class Tuber
       settles = SETTLING_COMMANDS.include?(verb)
       job_id = command[/\A\S+ (\d+)/, 1] if settles || verb == 'touch'
       jobs = verb == 'touch-all' ? :any : [job_id].compact
-      _with_retry(retransmit: retransmit, unless_lost: jobs, **options.slice(:retry_interval, :init)) do
+      _with_retry(retransmit: retransmit, unless_lost: jobs, patience: _patience_for(command),
+                  **options.slice(:retry_interval, :init)) do
         @mutex.synchronize do
           _raise_not_connected! unless connection
 
@@ -304,8 +307,8 @@ class Tuber
     # @raise [Tuber::DeadlineSoonError] A reserved job's TTR is about to expire
     #
     def reserve_batch(count, timeout = nil)
-      count = [count.to_i, batch_limits[:max_reserve_batch] || DEFAULT_BATCH_LIMIT].min
-      _with_retry do
+      count = [count.to_i, _batch_limits(patience: timeout)[:max_reserve_batch] || DEFAULT_BATCH_LIMIT].min
+      _with_retry(patience: timeout) do
         @mutex.synchronize do
           _raise_not_connected! unless connection
 
@@ -351,7 +354,8 @@ class Tuber
       totals = { deleted: 0, not_found: 0 }
       return totals if ids.empty?
 
-      ids.each_slice(batch_limits[:max_delete_batch] || DEFAULT_BATCH_LIMIT) do |chunk|
+      limits = _batch_limits(patience: Float::INFINITY, jobs: ids.map(&:to_s))
+      ids.each_slice(limits[:max_delete_batch] || DEFAULT_BATCH_LIMIT) do |chunk|
         counts = _delete_batch(chunk)
         totals[:deleted] += counts[:deleted]
         totals[:not_found] += counts[:not_found]
@@ -452,18 +456,7 @@ class Tuber
     #   @conn.batch_limits[:max_put_batch] # => 1000, or nil on beanstalkd
     #
     def batch_limits
-      socket, limits = @batch_limits
-      return limits if socket && socket.equal?(connection)
-
-      _with_retry do
-        @mutex.synchronize do
-          _raise_not_connected! unless connection
-
-          limits = _read_batch_limits.freeze
-          @batch_limits = [connection, limits]
-          limits
-        end
-      end
+      _batch_limits
     end
 
     # Sends a command answered with `OK <bytes>` and returns the body
@@ -544,6 +537,11 @@ class Tuber
     #
     # Any jobs it has reserved go back to their queues.
     #
+    # From another thread it also ends a command's wait for a server that's
+    # away (see Tuber::Configuration#wait_for_server), within half a second.
+    # The command raises Tuber::NotConnected, and the jobs, which the server
+    # can't be told of, wait out their ttr.
+    #
     # @example
     #  @conn.close
     #
@@ -554,6 +552,7 @@ class Tuber
         @session.start_over
       end
       @held.clear
+      @outage = nil
       _drop_socket
     end
 
@@ -911,6 +910,7 @@ class Tuber
     # takes only before it, and the request for each job's stats. A connection
     # that only puts sends neither. Callers hold the mutex.
     def _prepare_to_reserve
+      @reserves = true
       _join_session if @session && !@session.sent_on?(connection)
       _ask_for_reserve_meta
     end
@@ -1034,7 +1034,7 @@ class Tuber
     # @return [Hash] with :deleted and :not_found counts
     def _delete_batch(ids)
       ids = ids.map(&:to_s)
-      _with_retry(retransmit: false, unless_lost: ids) do
+      _with_retry(retransmit: false, unless_lost: ids, patience: Float::INFINITY) do
         @mutex.synchronize do
           _raise_not_connected! unless connection
 
@@ -1188,6 +1188,9 @@ class Tuber
     #   have ended that, or for a touch does no harm twice. The old socket's
     #   can't run later: the server refuses it once the session has moved. A
     #   batch is all or nothing, so one job speaks for it.
+    # @param [Numeric, nil] patience How long the command waits for a server
+    #   that's away, in seconds, rather than for the configured tries (see
+    #   #_backoff)
     # @param [Integer] tries The maximum number of tries in draining mode
     # @return [Object] Result of the block passed
     #
@@ -1216,15 +1219,21 @@ class Tuber
     # full set of tries: a server can be reached just before it restarts.
     # A connection closed with #close is left closed.
     #
+    # A worker's command with +patience+ doesn't fail fast. With no end to it,
+    # its reconnects don't run out of tries, whether it found the connection
+    # lost or lost it. One that ends only has the connection that was lost
+    # already healed for that long: losing it, it has the tries it always had.
+    #
     # Callers must not hold the mutex: healing takes it.
     #
-    def _with_retry(retry_interval: nil, init: true, tries: MAX_RETRIES, retransmit: true, unless_lost: [], &block)
+    def _with_retry(retry_interval: nil, init: true, tries: MAX_RETRIES, retransmit: true, unless_lost: [],
+                    patience: nil, &block)
       connect_interval = retry_interval || config.connect_retry_interval || DEFAULT_RETRY_INTERVAL
       connects_left = reconnected_at = nil
       timed_out = false
       resend = retransmit
       begin
-        if _heal_lost_connection(init: init)
+        if _heal_lost_connection(init: init, backoff: _backoff(patience, unless_lost, connect_interval))
           connects_left ||= _connect_tries
           reconnected_at = _now
         end
@@ -1234,8 +1243,14 @@ class Tuber
         Errno::ECONNREFUSED, SessionTaken, *TIMEOUT_ERRORS => ex
         timeout = TIMEOUT_ERRORS.any? { |klass| ex.is_a?(klass) }
         quick = resend && !timeout && reconnected_at && _now - reconnected_at < QUICK_DROP
-        connects_left = _connect_tries unless quick
-        left = _replace_socket(socket, init: init, tries: connects_left, retry_interval: connect_interval,
+        backoff = nil unless quick
+        backoff ||= _backoff(patience, unless_lost, connect_interval) if patience == Float::INFINITY
+        if backoff
+          connects_left = Float::INFINITY
+        elsif !quick
+          connects_left = _connect_tries
+        end
+        left = _replace_socket(socket, init: init, tries: connects_left, retry_interval: backoff || connect_interval,
                                spent_by: quick ? ex : nil)
         connects_left = left if left
         # A command answered SESSION_TAKEN wasn't run.
@@ -1344,6 +1359,56 @@ class Tuber
       end
     end
 
+    # #batch_limits, for a batch command that may wait for the server: what it
+    # asks first has to wait as it does (see #_with_retry).
+    def _batch_limits(patience: nil, jobs: [])
+      socket, limits = @batch_limits
+      return limits if socket && socket.equal?(connection)
+
+      _with_retry(patience: patience, unless_lost: jobs) do
+        @mutex.synchronize do
+          _raise_not_connected! unless connection
+
+          limits = _read_batch_limits.freeze
+          @batch_limits = [connection, limits]
+          limits
+        end
+      end
+    end
+
+    # How long +command+ waits for a server that's away (see
+    # Tuber::Configuration#wait_for_server). A plain reserve waits as long as
+    # it takes for a job, so it does for the server. A reserve with a timeout
+    # waits that long, so that a loop of them neither spins while the server is
+    # away nor is late to see that it should stop. And a job that's done is
+    # worth any wait: the server keeps it for its session, and runs it again if
+    # it never hears.
+    #
+    # @param [String] command The command line
+    # @return [Numeric, nil] Seconds, or nil for a command that doesn't wait
+    def _patience_for(command)
+      words = command[/\A[^\r\n]*/].split
+      case words[0]
+      when 'reserve', *SETTLING_COMMANDS then Float::INFINITY
+      when 'reserve-with-timeout'        then words[1].to_i
+      end
+    end
+
+    # The waits between the connects of a command that waits for the server.
+    #
+    # @param [Numeric, nil] patience As #_patience_for returns
+    # @param [Array<String>] jobs The ids of the jobs the command is for. It
+    #   waits only if the session holds one of them: without that the server
+    #   has given them back, and there's nothing to wait for.
+    # @param [Numeric] interval Seconds to wait first
+    # @return [Tuber::Backoff, nil] nil when it doesn't wait
+    def _backoff(patience, jobs, interval)
+      return unless patience && config.wait_for_server
+      return unless jobs.empty? || @session&.holds?(jobs)
+
+      Backoff.new(interval, patience)
+    end
+
     # Turns on TCP keepalive with the configured probe timings, so a read
     # blocked on a server that vanished without closing the connection fails
     # with Errno::ETIMEDOUT (or ECONNRESET, if the host is back and refuses
@@ -1376,22 +1441,23 @@ class Tuber
 
     # Reconnects a connection that was lost and not closed with #close, as
     # when the server was still down at the last reconnect: one connect
-    # attempt, then the tube state replayed onto it.
+    # attempt, or those +backoff+ allows, then the tube state replayed onto it.
     #
     # It holds the mutex throughout, so it is one heal however many threads
     # find the connection lost: the others wait for it, then go on with its
     # socket, and no command goes out on that socket before its tube state.
     #
     # @param [Boolean] init Whether to replay the tube state
+    # @param [Tuber::Backoff, nil] backoff For a command that waits
     # @return [Integer, nil] nil when there was nothing to heal
     # @raise [Tuber::NotConnected] The server still refused, naming why
-    def _heal_lost_connection(init:)
+    def _heal_lost_connection(init:, backoff: nil)
       return if @connection || @closed
 
       @mutex.synchronize do
         return if @connection || @closed
 
-        _reconnect(tries: 1, init: init)
+        _reconnect(tries: backoff ? Float::INFINITY : 1, retry_interval: backoff, init: init)
       end
     end
 
@@ -1402,8 +1468,9 @@ class Tuber
     #
     # @param [TCPSocket, nil] socket The socket the command was sent on
     # @param [Boolean] init Whether to replay the tube state
-    # @param [Integer] tries The maximum number of connect attempts
-    # @param [Numeric] retry_interval The time to wait between connect attempts
+    # @param [Numeric] tries The maximum number of connect attempts
+    # @param [Numeric, Tuber::Backoff] retry_interval The time to wait between
+    #   connect attempts
     # @param [Exception, nil] spent_by What the socket failed with, when that
     #   spends the try it was connected with: the rest are left, after a wait.
     #   The wait holds the mutex, as the ones between connects do, so that no
@@ -1418,8 +1485,7 @@ class Tuber
         _drop_socket
         if spent_by
           tries -= 1
-          _raise_not_connected!(spent_by) if tries <= 0
-          sleep(retry_interval)
+          _raise_not_connected!(spent_by) unless tries > 0 && _wait_to_retry(retry_interval)
         end
         _reconnect(tries: tries, retry_interval: retry_interval, init: init)
       end
@@ -1482,10 +1548,12 @@ class Tuber
     # trying, and drops a socket it got. A command that found its socket dead
     # during a shutdown would otherwise reconnect and be sent again.
     #
-    # @param [Integer] tries The maximum number of connect attempts
-    # @param [Numeric] retry_interval The time to wait between attempts
+    # @param [Numeric] tries The maximum number of connect attempts,
+    #   Float::INFINITY to leave it to a Backoff
+    # @param [Numeric, Tuber::Backoff, nil] retry_interval The time to wait
+    #   between attempts
     # @param [Boolean] init Whether to replay the tube state
-    # @return [Integer] The tries left, counting the one that connected:
+    # @return [Numeric] The tries left, counting the one that connected:
     #   +tries+ if the first did. It isn't spent unless the connection proves
     #   no good (see #_with_retry).
     # @raise [Tuber::NotConnected] Every attempt failed, naming why, or the
@@ -1495,18 +1563,21 @@ class Tuber
     def _connect(tries: MAX_RETRIES, retry_interval: DEFAULT_RETRY_INTERVAL, init: false)
       until @closed
         begin
+          began = _now if @reserves
           establish_connection
           break if @closed
 
           _restore_state(init)
+          _end_outage
           return tries
         rescue UnexpectedResponse, NotConnected
           raise # from the replay: not to be tried again
         rescue *CONNECT_ERRORS, IOError => ex
           _drop_socket
           tries -= 1
+          _note_outage(ex, began)
           _raise_not_connected!(ex) if tries <= 0 || (ex.is_a?(NotUpgraded) && ex.permanent?)
-          sleep(retry_interval || DEFAULT_RETRY_INTERVAL)
+          _raise_not_connected!(ex) unless _wait_to_retry(retry_interval)
         rescue StandardError => ex
           _drop_socket
           _raise_not_connected!(ex)
@@ -1515,6 +1586,65 @@ class Tuber
 
       _drop_socket
       _raise_not_connected!
+    end
+
+    # Waits before the next connect attempt, which for a Backoff can be a while:
+    # it's slept half a second at a time, so that a #close ends it.
+    #
+    # @param [Numeric, Tuber::Backoff, nil] interval
+    # @return [Boolean] false if there's to be no next one: the Backoff's time
+    #   is up
+    def _wait_to_retry(interval)
+      unless interval.is_a?(Backoff)
+        sleep(interval || DEFAULT_RETRY_INTERVAL)
+        return true
+      end
+
+      left = interval.next
+      return false unless left
+
+      while left > 0 && !@closed
+        sleep([left, 0.5].min)
+        left -= 0.5
+      end
+      true
+    end
+
+    # Records a connect that failed, for a connection that reserves jobs: the
+    # rest have raised, so whoever uses them knows. It's logged once an outage,
+    # and on_outage is told once it has gone on for outage_after. Callers hold
+    # the mutex.
+    #
+    # @param [Exception] error
+    # @param [Float] began When the connect was begun
+    def _note_outage(error, began)
+      return unless @reserves
+
+      first = @outage.nil?
+      @outage ||= Outage.new(_server_name, began)
+      @outage.failed(error)
+      config.log("can't reach the server at #{_server_name} (#{error.class}: #{error.message})") if first
+      return if @outage.reported || @outage.seconds < config.outage_after
+
+      @outage.reported = true
+      _tell_of(@outage)
+    end
+
+    # The server has been reached. Callers hold the mutex.
+    def _end_outage
+      return unless @outage
+
+      outage, @outage = @outage, nil
+      outage.over!
+      config.log("reached the server at #{outage.address} again after #{outage.seconds.round(1)} seconds")
+      _tell_of(outage) if outage.reported
+    end
+
+    # Calls on_outage. Whatever is wrong with it, the worker still reconnects.
+    def _tell_of(outage)
+      config.on_outage&.call(outage)
+    rescue StandardError => ex
+      config.log("on_outage raised #{ex.class}: #{ex.message}")
     end
 
     # The host provided by the TUBER_URL environment variable (or BEANSTALKD_URL,
@@ -1552,11 +1682,15 @@ class Tuber
     # @param [Exception, nil] cause The error that stopped the connect
     # @raise [Tuber::NotConnected] Beanstalkd is no longer connected
     def _raise_not_connected!(cause = nil)
-      # An address that couldn't be read may have a password in it.
-      server = @http || (@host ? "#{@host}:#{@port}" : @address.to_s.sub(%r{//.*@}, '//...@'))
-      message = "Connection to beanstalk '#{server}' is closed!"
+      message = "Connection to beanstalk '#{_server_name}' is closed!"
       message += " (#{cause.class}: #{cause.message})" if cause && !cause.is_a?(Tuber::NotConnected)
       raise Tuber::NotConnected, message
+    end
+
+    # @return [String] The server's address for a message. One that couldn't be
+    #   read may have a password in it, which is left out.
+    def _server_name
+      (@http || (@host ? "#{@host}:#{@port}" : @address.to_s.sub(%r{//.*@}, '//...@'))).to_s
     end
 
   end # Connection

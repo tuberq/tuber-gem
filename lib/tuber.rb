@@ -2,7 +2,7 @@
 
 require 'thread' unless defined?(Mutex)
 
-%w(version configuration errors reply_body http_address session connection tube job stats schedules cons rates capacity).each do |f|
+%w(version configuration errors reply_body http_address backoff outage session connection tube job stats schedules cons rates capacity).each do |f|
   require "tuber/#{f}"
 end
 

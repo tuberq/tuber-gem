@@ -4,6 +4,16 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+**A worker now waits for a server that's away, for as long as it takes**, where it
+raised `Tuber::NotConnected` after about two seconds. If yours relies on that error to
+exit, set `config.wait_for_server = false`.
+
+* `reserve`, and the `delete`, `release` or `bury` of a job the server has kept for the client, no longer run out of reconnect tries. They try after 1, 2, 4 and 8 seconds and then every 10, so a worker picks up by itself after any outage, and a job it finished meanwhile is deleted and not run again. A `reserve` or `reserve_batch` with a timeout on a connection that's already lost waits that long before it raises, where it raised at once. Everything else, such as a `put` or a new client's first connect, still fails fast. `close` from another thread ends the wait. [More](README.md#workers-wait-for-the-server).
+* A worker's connection logs when it can't reach the server and when it can again, to `config.logger`, or to standard error without one.
+* `config.on_outage` is called with a `Tuber::Outage` once an outage has lasted `config.outage_after` seconds (30), and again when it's over, for an error tracker.
+
 ## 0.20.0 (December 15 2026)
 
 For Tuber 0.31.0: the names it gives two sets of stats, and

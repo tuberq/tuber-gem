@@ -227,8 +227,9 @@ describe 'sessions' do
         sleep 1
       end
 
-      assert_equal 1, @logged.size, @logged.inspect
-      assert_match(/lost job #{short.id}, /, @logged.first)
+      lost = @logged.grep(/lost/)
+      assert_equal 1, lost.size, @logged.inspect
+      assert_match(/lost job #{short.id}, /, lost.first)
       assert_equal %w[ready reserved], [state(short), state(long)]
       assert_equal 'DELETED', long.delete[:status]
     end

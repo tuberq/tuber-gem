@@ -44,9 +44,39 @@ class Tuber
     # go back at once. A worker that exits gives them back either way.
     attr_accessor :sessions
 
-    # What Tuber::Jobs#keep_alive tells of a job it lost, or stopped keeping:
-    # anything with a +warn+, such as a Logger or Rails.logger. nil, the
-    # default, is Ruby's own +warn+, to standard error.
+    # Whether a worker waits for a server that's away for as long as it takes,
+    # rather than raising Tuber::NotConnected once its reconnect tries are
+    # spent: on by default. It's for a connection that reserves jobs, in
+    #
+    # - a +reserve+ without a timeout. One with a timeout, on a connection
+    #   already lost, waits that long for the server before it raises.
+    # - a +delete+, +release+ or +bury+ of a job its session holds, which the
+    #   server keeps for it meanwhile. Given up on, a finished job would run
+    #   again.
+    #
+    # Its connects start connect_retry_interval apart, and the waits double up
+    # to Tuber::Backoff::MAX seconds. Tuber::Connection#close from another
+    # thread ends the wait, and the command raises Tuber::NotConnected.
+    #
+    # Everything else raises as before, a +put+ above all: a web request
+    # shouldn't wait for a queue that's down.
+    attr_accessor :wait_for_server
+
+    # Called with a Tuber::Outage when a worker's connection hasn't been able to
+    # reach the server for outage_after seconds, and again when it has, with
+    # its +over?+ true: to report it, say, to an error tracker. It's once each
+    # for an outage, however many connects fail, and none for a shorter one.
+    # Each connection has its own outage.
+    #
+    # It's called between two connects, so it shouldn't take long, and mustn't
+    # use the client whose connection it is. An error it raises is logged.
+    attr_accessor :on_outage
+    attr_accessor :outage_after        # seconds without the server before on_outage
+
+    # Where the gem says that a worker's connection can't reach the server,
+    # and when it can again, and what Tuber::Jobs#keep_alive has to say of a job
+    # it lost, or stopped keeping: anything with a +warn+, such as a Logger or
+    # Rails.logger. nil, the default, is Ruby's own +warn+, to standard error.
     attr_accessor :logger
 
     # How hard a client tries to connect — "how long should this ride out a
@@ -62,7 +92,8 @@ class Tuber
     # Both settings cover the initial connect, #reconnect!, and the reconnect
     # of a connection already established: raising connect_retries lifts its
     # budget along with the others', and connect_retry_interval spaces its
-    # attempts.
+    # attempts. A worker's commands that wait for the server don't count them
+    # (see #wait_for_server).
     attr_accessor :connect_retries          # extra connect attempts, 0 = one shot
     attr_accessor :connect_retry_interval   # seconds between connect attempts
 
@@ -82,10 +113,21 @@ class Tuber
       @keepalive_interval  = 10
       @keepalive_count     = 3
       @sessions            = true
+      @wait_for_server     = true
+      @on_outage           = nil
+      @outage_after        = 30
       @logger              = nil
       @connect_retries     = 0
       # Matches Tuber::Connection::DEFAULT_RETRY_INTERVAL, which is not loaded yet.
       @connect_retry_interval = 1
+    end
+
+    # Writes a line to #logger, or to standard error without one.
+    #
+    # @api private
+    def log(message)
+      message = "[tuber] #{message}"
+      logger ? logger.warn(message) : warn(message)
     end
   end # Configuration
 end # Tuber
