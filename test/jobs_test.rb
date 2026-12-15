@@ -172,6 +172,81 @@ describe Tuber::Jobs do
     end
   end # process! on a hyphenated tube
 
+  # What a job the loop buried says it was buried for.
+  describe "for process! and the reason for a bury" do
+    before do
+      require_bury_reasons!
+      cleanup_tubes!(['tube_reason'])
+      @reason = @beanstalk.tubes.find('tube_reason')
+    end
+
+    def buried_for
+      @reason.peek(:buried).stats.bury_reason
+    end
+
+    it "should be the error the handler raised" do
+      @jobs.register('tube_reason') { |_| @jobs.stop!; raise KeyError, "key not found: :id" }
+      @reason.put "reason error"
+      @jobs.process!
+      assert_equal 'KeyError', buried_for
+    end
+
+    it "should be the last error once its retries are used up" do
+      errors = [Timeout::Error, IOError]
+      @jobs.register('tube_reason', :retry_on => [Timeout::Error, IOError], :max_retries => 1) do |_|
+        @jobs.stop! if errors.size == 1
+        raise errors.shift
+      end
+      @reason.put "reason retries"
+      @jobs.process!(:release_delay => 0)
+      assert_equal 'IOError', buried_for
+    end
+
+    it "should be AbortProcessingError for the job that stopped the loop" do
+      @jobs.register('tube_reason') { |_| raise Tuber::AbortProcessingError }
+      @reason.put "reason abort"
+      @jobs.process!
+      assert_equal 'Tuber::AbortProcessingError', buried_for
+    end
+
+    it "should be an error that ends the loop" do
+      @jobs.register('tube_reason') { |_| raise NotImplementedError }
+      @reason.put "reason not implemented"
+      assert_raises(NotImplementedError) { @jobs.process! }
+      assert_equal 'NotImplementedError', buried_for
+    end
+
+    it "should be the handler's error, not a later one of the loop's" do
+      # The loop reserves again after a NotFoundError, still holding the job.
+      # With under a second of its ttr left the server answers DEADLINE_SOON,
+      # and the loop buries the job for that.
+      @jobs.register('tube_reason') do |job|
+        raise Tuber::NotFoundError.new('NOT_FOUND', 'peek 1') if job.body == 'first'
+        @jobs.stop!
+      end
+      @reason.put 'first', :ttr => 1
+      @reason.put 'last', :delay => 1
+      @jobs.process!(:reserve_timeout => 5)
+      assert_equal 'Tuber::NotFoundError', buried_for
+    end
+
+    it "should be none for a job the loop was left with no error" do
+      # And not the error of the job before.
+      bodies = []
+      @jobs.register('tube_reason', :retry_on => [IOError]) do |job|
+        bodies << job.body
+        raise IOError if job.body == 'first'
+        throw :left
+      end
+      @reason.put 'first', :pri => 1
+      @reason.put 'second', :pri => 2
+      catch(:left) { @jobs.process!(:release_delay => 60) }
+      assert_equal %w[first second], bodies
+      assert_equal 'second', @reason.peek(:buried).body
+      assert_nil buried_for
+    end
+  end # process! and the reason for a bury
+
   # The commands from the first reserve on: those before it (watch, ignore)
   # are set-up.
   def commands_from_reserve(sent)
@@ -223,7 +298,7 @@ describe Tuber::Jobs do
       sent = record_commands
       @jobs.process!
       id = @ids.first
-      assert_equal ['reserve', "stats-job #{id}", "stats-job #{id}", "bury #{id} 100"],
+      assert_equal ['reserve', "stats-job #{id}", "stats-job #{id}", *bury_commands(id, 100, 'RuntimeError')],
         commands_from_reserve(sent)
       assert_equal 1, @trips.stats.current_jobs_buried
     end
@@ -273,7 +348,7 @@ describe Tuber::Jobs do
       sent = record_commands
       @jobs.process!
       id = @ids.first
-      assert_equal ['reserve', "bury #{id} 100"], commands_from_reserve(sent)
+      assert_equal ['reserve', *bury_commands(id, 100, 'RuntimeError')], commands_from_reserve(sent)
       assert_equal 1, @trips.stats.current_jobs_buried
     end
 

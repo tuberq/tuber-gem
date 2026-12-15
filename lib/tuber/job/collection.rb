@@ -131,6 +131,9 @@ class Tuber
     # handler, or to release or bury it. From beanstalkd or an older tuber,
     # each of those costs one.
     #
+    # A job the loop buries has the class of the error that did it as its
+    # reason (see Tuber::Job#bury), in its +stats.bury_reason+.
+    #
     # @param [Hash{String => Integer}] options Settings for processing
     # @option options [Integer] release_delay Delay in seconds before to make job ready again
     # @option options [Integer] reserve_timeout Number of seconds to wait for a job before checking a different server
@@ -140,16 +143,19 @@ class Tuber
       release_delay = options.delete(:release_delay) || RELEASE_DELAY
       reserve_timeout = options.delete(:reserve_timeout) || RESERVE_TIMEOUT
       client.tubes.watch!(*processors.keys)
+      failure = nil # the first error since @current_job was reserved
       while !stop? do
         begin
           @current_job = client.tubes.reserve(reserve_timeout)
+          failure = nil
           processor = processors[@current_job.tube]
           begin
             processor[:block].call(@current_job)
             # Deleting a job the handler released, buried or deleted would
             # undo what it did.
             @current_job.delete unless @current_job.settled?
-          rescue *processor[:retry_on]
+          rescue *processor[:retry_on] => e
+            failure = e
             # A job the handler settled before raising is left as it left it.
             # One still held has its count of releases in the stats it was
             # reserved with, if the server sent them: only the holder can
@@ -169,17 +175,23 @@ class Tuber
               end
             end
           end
-        rescue AbortProcessingError
+        rescue AbortProcessingError => e
+          failure ||= e
           break
-        rescue Tuber::JobNotReserved, Tuber::NotFoundError, Tuber::TimedOutError
+        rescue Tuber::JobNotReserved, Tuber::NotFoundError, Tuber::TimedOutError => e
+          failure ||= e
           # The while checks stop? before the next reserve; a retry wouldn't.
           retry unless stop?
-        rescue StandardError # handles unspecified errors
+        rescue StandardError => e # handles unspecified errors
+          failure ||= e
           # Burying a job the handler settled would raise, out of the loop.
-          @current_job.bury if @current_job && !@current_job.settled?
+          @current_job.bury(:reason => failure) if @current_job && !@current_job.settled?
+        rescue Exception => e # NotImplementedError or Interrupt, say: it ends the loop
+          failure ||= e
+          raise
         ensure # bury if still reserved; a job settled above needs no asking
           if @current_job && !@current_job.settled? && @current_job.exists? && @current_job.reserved?
-            @current_job.bury
+            @current_job.bury(:reason => failure)
           end
           @current_job = nil
         end

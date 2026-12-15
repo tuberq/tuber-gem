@@ -155,6 +155,33 @@ class MiniTest::Unit::TestCase
     skip "requires a Tuber server with tube times" unless $tuber_tube_times
   end
 
+  # Whether the server takes a reason with a bury (tuberq/tuber#54), which
+  # came with list-jobs and its max-list-jobs in stats. Until
+  # ghcr.io/tuberq/tuber:latest has it, the tests that need one run only
+  # locally, against a server built from tuber's main.
+  def bury_reasons?
+    if $tuber_bury_reasons.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        $tuber_bury_reasons = client.connection.transmit('stats')[:body].key?('max-list-jobs')
+      ensure
+        client.close
+      end
+    end
+    $tuber_bury_reasons
+  end
+
+  # Skips the current test unless the server takes a reason with a bury.
+  def require_bury_reasons!
+    skip "requires a Tuber server that takes a bury's reason" unless bury_reasons?
+  end
+
+  # What a bury with a reason sends: without it as well, to a server that
+  # refuses one.
+  def bury_commands(id, pri, reason)
+    ["bury #{id} #{pri} reason=#{reason}", ("bury #{id} #{pri}" unless bury_reasons?)].compact
+  end
+
   # Skips the current test unless the server takes put-batch, which it says
   # by reporting max-put-batch in stats (tuberq/tuber#5). Until
   # ghcr.io/tuberq/tuber:latest has it, these run only locally, against a

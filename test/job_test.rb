@@ -57,6 +57,97 @@ describe Tuber::Job do
     end
   end # bury
 
+  describe "for #bury with a reason" do
+    before do
+      @tube.clear
+      @tube.put "foo bury reason", :pri => 5
+    end
+
+    # An exception of +klass+, as if raised.
+    def reason_for(klass)
+      Tuber::Job.reason(klass.new)
+    end
+
+    it "should have the reason in its stats until it's kicked" do
+      require_bury_reasons!
+      job = @tube.reserve
+      job.bury(:reason => 'Net::ReadTimeout')
+      assert_equal 'buried', job.stats.state
+      assert_equal 5, job.stats.pri
+      assert_equal 'Net::ReadTimeout', job.stats.bury_reason
+      job.kick
+      assert_nil job.stats.bury_reason
+    end
+
+    it "should take an exception for its class's name" do
+      require_bury_reasons!
+      job = @tube.reserve
+      job.bury(:reason => KeyError.new("key not found: :id"))
+      assert_equal 'KeyError', job.stats.bury_reason
+    end
+
+    it "should only take what the server does" do
+      require_bury_reasons!
+      ['500', ':x', 'x', :exit, KeyError, 'aZ09-+/;.$_():-', 'r' * 200].each do |reason|
+        job = @tube.reserve
+        sent = record_commands
+        job.bury(:reason => reason)
+        # One command: the server didn't refuse it.
+        assert_equal ["bury #{job.id} 5 reason=#{reason}"], sent
+        assert_equal reason.to_s, job.stats.bury_reason
+        job.kick
+      end
+    end
+
+    it "should send nothing for a reason tuber would refuse" do
+      job = @tube.reserve
+      ['connection timed out', "x\r\ndelete #{job.id}", "x\n", '-x', 'Foo:', ':', '', 'Café', 'r' * 201].each do |reason|
+        assert_sends_nothing do
+          ex = assert_raises(ArgumentError) { job.bury(:reason => reason) }
+          assert_match(/invalid reason/, ex.message)
+        end
+      end
+      assert_equal 'reserved', job.stats.state
+      refute job.settled?
+    end
+
+    it "should bury without it on a server that refuses one" do
+      # As beanstalkd and tuber up to 0.30.0 do, whatever the server here.
+      job = @tube.reserve
+      @beanstalk.connection.singleton_class.prepend(Module.new do
+        def transmit(command, **)
+          raise Tuber::BadFormatError.new('BAD_FORMAT', command) if command.include?('reason=')
+          super(command)
+        end
+      end)
+      sent = record_commands
+      assert_equal 'BURIED', job.bury(:pri => 5, :reason => 'KeyError')[:status]
+      assert_equal ["bury #{job.id} 5 reason=KeyError", "bury #{job.id} 5"], sent
+      assert job.settled?
+      assert_equal 'buried', job.stats.state
+    end
+
+    it "should raise for a pri the server refuses, with a reason or not" do
+      job = @tube.reserve
+      assert_raises(Tuber::BadFormatError) { job.bury(:pri => 'high', :reason => 'KeyError') }
+      refute job.settled?
+      assert_equal 'reserved', job.stats.state
+    end
+
+    it "should have a name for an exception of any class" do
+      unnamed = Class.new(KeyError)
+      assert_equal 'KeyError', reason_for(unnamed)
+      assert_equal 'KeyError', reason_for(Module.new.const_set(:Inner, Class.new(KeyError)))
+      assert_equal 'Tuber::NotConnected', reason_for(Tuber::NotConnected)
+      assert_equal 'KeyError', reason_for(Class.new(KeyError) { prepend Comparable; include Enumerable })
+      named = lambda { |name| Class.new(StandardError) { define_singleton_method(:name) { name } } }
+      assert_equal 'Caf_::_rror', reason_for(named.call('Café::Érror'))
+      assert_equal 'R' * 200, reason_for(named.call('R' * 201))
+      assert_equal 'R' * 198, reason_for(named.call("#{'R' * 198}::Cut"))
+      assert_equal 'Symbol', reason_for(named.call(:Symbol))
+    end
+  end # bury with a reason
+
   describe "for #release" do
     before do
       @time = Time.now.to_i
