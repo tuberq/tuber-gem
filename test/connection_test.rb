@@ -1012,6 +1012,75 @@ describe Tuber::Connection do
     end
   end # NotConnected messages
 
+  # What comes back isn't always a reply. A first word the connection doesn't
+  # know is taken for success, so these used to be too: a put to tuber's HTTP
+  # port was reported as done, and the job was gone.
+  describe 'for an answer that is not a reply' do
+    # Answers the first line of each connection with +answer+ and closes it,
+    # as tuber's HTTP port does a command. Returns its address.
+    def start_answering(answer)
+      @server = TCPServer.new('127.0.0.1', 0)
+      @answering = Thread.new do
+        loop do
+          client = @server.accept
+          client.readline
+          client.write(answer)
+          client.close
+        rescue EOFError, SystemCallError
+          nil # a connection that sent nothing
+        end
+      rescue IOError
+        nil # closed by the test
+      end
+      "127.0.0.1:#{@server.addr[1]}"
+    end
+
+    after do
+      @client.close if @client
+      @server.close if @server
+      @answering.join if @answering
+    end
+
+    http = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 16\r\n" \
+           "Connection: close\r\n\r\n400 Bad Request\n"
+    {
+      'put'                       => ->(client) { client.tubes['default'].put('a job') },
+      'put to a tube not yet used' => ->(client) { client.tubes['orders'].put('a job') },
+      'put_batch'                 => ->(client) { client.tubes['orders'].put_batch([['a job']]) },
+      'reserve'                   => ->(client) { client.tubes.reserve(1) },
+      'reserve_batch'             => ->(client) { client.connection.reserve_batch(2) },
+      'delete_batch'              => ->(client) { client.connection.delete_batch([1]) },
+      'stats'                     => ->(client) { client.stats.version },
+      'schedules.list'            => ->(client) { client.schedules.list },
+    }.each do |name, command|
+      it "raises NotConnected for a #{name} answered in HTTP, every time" do
+        @client = Tuber.new(start_answering(http))
+
+        # The second is on a new connection, and must not read what's left of
+        # the first answer as its reply.
+        2.times do
+          err = assert_raises(Tuber::NotConnected) { command.call(@client) }
+          assert err.message.start_with?("Connection to beanstalk '#{@client.connection.address}' is closed!"), err.message
+          assert_includes err.message, '"HTTP/1.1 400 Bad Request"'
+          assert_includes err.message, "that's an HTTP port"
+        end
+      end
+    end
+
+    it "says none of a put_batch's jobs are in doubt, as none was sent" do
+      @client = Tuber.new(start_answering(http))
+      err = assert_raises(Tuber::NotConnected) { @client.tubes['orders'].put_batch([['a'], ['b']]) }
+      assert_kind_of Tuber::PutBatchFailure, err
+      assert_equal [[], 0], [err.inserted, err.in_doubt]
+    end
+
+    it "doesn't take a reply cut off partway for a whole one" do
+      @client = Tuber.new(start_answering('INSER'))
+      err = assert_raises(EOFError) { @client.tubes['default'].put('a job') }
+      assert_match(/partway through a reply/, err.message)
+    end
+  end # not a reply
+
   describe 'for a unix: address' do
     before do
       # Resolved, as macOS's temporary directory is behind a symlink, which

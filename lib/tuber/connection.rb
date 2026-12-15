@@ -193,7 +193,7 @@ class Tuber
 
           _ask_for_reserve_meta if RESERVE_COMMANDS.include?(verb)
           _write(command + "\r\n", read_timeout: _read_timeout_for(command))
-          res = connection.readline
+          res = _read_line
           response = parse_response(command, res)
           _remember_reserve_meta(response) if verb == 'reserve-meta'
           response
@@ -228,7 +228,7 @@ class Tuber
           _ask_for_reserve_meta
           _write(cmd + "\r\n", read_timeout: _read_timeout_for(cmd))
 
-          header = connection.readline.chomp
+          header = _read_line.chomp
           status, actual_count_str = header.split(/\s/, 2)
 
           raise UnexpectedResponse.from_status(status, cmd) unless status == "RESERVED_BATCH"
@@ -237,7 +237,7 @@ class Tuber
           # that raises partway would leave the rest of the reply unread, to
           # be read as the replies to later commands.
           frames = Array.new(actual_count_str.to_i) do
-            _, job_id, bytes_str, *fields = connection.readline.chomp.split(/\s/)
+            _, job_id, bytes_str, *fields = _read_line.chomp.split(/\s/)
             [job_id, _read_body(bytes_str.to_i, cmd), fields]
           end
           frames.map do |job_id, body, fields|
@@ -394,7 +394,7 @@ class Tuber
           _raise_not_connected! unless connection
 
           _write(command + "\r\n")
-          status, bytes = connection.readline.chomp.split(/\s/, 2)
+          status, bytes = _read_line.chomp.split(/\s/, 2)
           raise UnexpectedResponse.from_status(status, command) unless status == 'OK'
 
           _read_body(bytes.to_i, command).force_encoding(Encoding::UTF_8)
@@ -750,7 +750,28 @@ class Tuber
       frame = "#{command}\r\n".b
       frame << body.b << "\r\n" if body
       _write(frame)
-      connection.readline.chomp
+      _read_line.chomp
+    end
+
+    # Reads one line of a reply. Every line goes through here, since what comes
+    # back isn't always one, and a first word that isn't a known error is taken
+    # for success: a put would be reported as done that no queue ever had.
+    # Callers hold the mutex.
+    #
+    # @return [String] The line with its CRLF
+    # @raise [EOFError] The connection closed partway through the line, or
+    #   before it
+    # @raise [Tuber::NotConnected] The server answers in HTTP, as tuber's
+    #   --http-port and --metrics-port do. It closes after that, so the socket
+    #   is dropped.
+    def _read_line
+      line = connection.readline
+      raise EOFError, "the connection closed partway through a reply" unless line.end_with?("\n")
+      return line unless line.start_with?('HTTP/')
+
+      _drop_socket
+      _raise_not_connected!(UnexpectedResponse.new(line[/\S+/], nil, "answered #{line.chomp.inspect}: " \
+                                                                     "that's an HTTP port, not the queue's"))
     end
 
     # Reads a reply's body of +bytes+ and the CRLF after it. Callers hold the
@@ -802,7 +823,7 @@ class Tuber
     # @return [Hash{Symbol => Integer, nil}]
     def _read_batch_limits
       _write("stats\r\n")
-      stats = parse_response('stats', connection.readline)[:body]
+      stats = parse_response('stats', _read_line)[:body]
       stats = {} unless stats.is_a?(Hash)
       BATCH_LIMIT_FIELDS.to_h do |key, field|
         value = stats[field]
@@ -821,7 +842,7 @@ class Tuber
           cmd = "delete-batch #{ids.join(' ')}"
           _write(cmd + "\r\n")
 
-          res = connection.readline.chomp
+          res = _read_line.chomp
           status, deleted, not_found = res.split(/\s/)
 
           raise UnexpectedResponse.from_status(status, cmd) unless status == "DELETED_BATCH"
@@ -906,7 +927,7 @@ class Tuber
           chunk.each { |args, body| frame << args.b << "\r\n" << body.b << "\r\n" }
           _write(frame)
 
-          header = connection.readline.chomp
+          header = _read_line.chomp
           status, count = header.split(' ', 2)
           # A reply other than INSERTED_BATCH refuses the whole chunk: a
           # BAD_FORMAT or JOB_TOO_BIG frame, or in strict mode an
@@ -926,7 +947,7 @@ class Tuber
           # One line per job tried. Every line but the last is INSERTED: the
           # server stops at the first refusal. The last can be a refusal even
           # when count is the chunk's size, so its status decides, not count.
-          lines = Array.new(count) { connection.readline.chomp }
+          lines = Array.new(count) { _read_line.chomp }
           refusal = lines.pop unless lines.last.start_with?('INSERTED ')
           accepted = lines.map do |line|
             unless line.start_with?('INSERTED ')

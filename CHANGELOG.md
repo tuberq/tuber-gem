@@ -4,6 +4,10 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+* Fix puts being lost without an error when the address is an HTTP port, such as tuber's `--metrics-port` or Tuber 0.30.0's `--http-port`. The gem took any first word it didn't know as success, so the `HTTP/1.1 400 Bad Request` such a port answers a command with made `put` and `put_batch` return as if the jobs had got in. Every command now raises `Tuber::NotConnected`, saying it's an HTTP port. A reply cut off partway by a lost connection was taken the same way, and is now an `EOFError`, as a connection lost before its reply is.
+
 ## 0.18.0 (December 11 2026)
 
 For Tuber 0.25.0 to 0.28.0: stats-tube's histograms come as Hashes, and
