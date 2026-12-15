@@ -4,7 +4,13 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
-## Unreleased
+## 0.20.0 (December 15 2026)
+
+For Tuber 0.31.0: the names it gives two sets of stats, and
+`jobs.keep_alive`, which keeps jobs reserved while they're worked on, so that a
+ttr needn't cover the longest job. **Stats are renamed**: look for `running` on a
+`con:` key's stats and `total_idp_dedups_*` on a tube's before updating, as both
+are now nil.
 
 * **`tuber.cons.stats(key).running` is now `reserved`**, the name Tuber 0.31.0 gives it, and `tube.stats` has `total_deduped_ready`, `_reserved`, `_delayed`, `_buried` and `_deleted` in place of `total_idp_dedups_ready` and the rest. The gem uses the new names with older Tubers too. The old ones are now nil, not an error, so look for them before updating. An earlier gem passes on whichever names the server sends.
 * `jobs.keep_alive(every: 30, max: 4 * 3600) { work }` touches every job the client holds, every 30 seconds while the block runs, so a job's ttr needn't be as long as its work can take. The jobs of a worker that's killed then go back to their queues in minutes, where with a ttr of hours they stay reserved that long after Tuber 0.30.0 (see 0.19.0), with their `con:` and `idp:` keys. After `max` seconds the touches stop and the ttr runs out, so a job that hangs isn't kept for ever. It covers a whole `reserve_batch`, and warns when a job was lost all the same. Put the jobs with a shorter ttr to gain from it: a touch gives each its own again. [More](README.md#jobs-that-outlast-their-ttr).
