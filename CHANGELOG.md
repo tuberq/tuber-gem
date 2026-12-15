@@ -4,11 +4,13 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
-## Unreleased
+## 0.19.0 (December 15 2026)
 
 For Tuber 0.30.0 and the one after: connecting over HTTP, so that a proxy such
-as Caddy can stand in front of tuber and add TLS, and keeping reserved jobs when
-the proxy, the network or tuber itself drops the connection.
+as Caddy can stand in front of tuber and add TLS, keeping reserved jobs when the
+proxy, the network or tuber itself drops the connection, and giving a reason for
+a bury, to list and retry the jobs buried for it. **Update to this before
+updating Tuber past 0.30.0** if you read the times in `schedules.stats`.
 
 * A worker keeps its reserved jobs when its connection drops or tuber restarts, with the Tuber after 0.30.0. They went back to the queue at once, so another worker could start a job the first was still doing, and the first one's `delete` raised. A connection now starts a session (tuber's `session <id>`) before its first reserve and resumes it when it reconnects, and a `delete`, `release`, `bury` or `touch` that found the connection dead is sent again if tuber still has the job reserved for it. Over a restart of tuber it needs `-b`. **A worker that's killed outright now leaves its jobs waiting for their ttr**, as tuber can't tell that from a dropped connection. One that exits, or is sent `SIGTERM`, gives them back at once, as before. `Tuber.configuration.sessions = false`, or `Tuber.new(address, session: false)`, goes back to the old way, and `session: "worker-1"` names the session. Beanstalkd and older Tubers answer `UNKNOWN_COMMAND`, once for each connection that reserves, and work as before. [More](README.md#keeping-jobs-when-the-connection-drops).
 * `Tuber.new('https://queue.example.com')`, or such a `TUBER_URL`, connects through a proxy that adds TLS, and `http://` to one that doesn't or to Tuber 0.30.0's `--http-port` itself. The port is 80 or 443 unless given, and a path replaces `/tuber`. Certificates are checked, against the system's authorities or those in `SSL_CERT_FILE`. A restart of the proxy or of tuber behind it is ridden out as one of tuber's is. There's no way to send a credential yet. An address of this kind that can't be connected to raises `Tuber::NotConnected` as any other does, and when the server answered with something else its `cause` is a `Tuber::NotUpgraded`, with the HTTP `status`. [More](README.md#http-and-tls).
