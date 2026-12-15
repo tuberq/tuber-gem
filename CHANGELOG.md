@@ -6,7 +6,8 @@ beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for refer
 
 ## Unreleased
 
-* `job.touch_every(30) { work }` touches a job every 30 seconds while the block runs, so its ttr needn't be as long as the work can take. A job whose worker is killed then goes back to its queue in minutes, where one with a ttr of hours stayed reserved that long after Tuber 0.30.0 (see 0.19.0), with its `con:` and `idp:` keys. `jobs.process!(touch_every: 30)` does it for every job the loop runs. The ttr no longer ends a job that hangs, so give it a timeout of its own. [More](README.md#jobs-that-outlast-their-ttr).
+* `jobs.keep_alive(every: 30, max: 4 * 3600) { work }` touches every job the client holds, every 30 seconds while the block runs, so a job's ttr needn't be as long as its work can take. The jobs of a worker that's killed then go back to their queues in minutes, where with a ttr of hours they stay reserved that long after Tuber 0.30.0 (see 0.19.0), with their `con:` and `idp:` keys. After `max` seconds the touches stop and the ttr runs out, so a job that hangs isn't kept for ever. It covers a whole `reserve_batch`, and warns when a job was lost all the same. Put the jobs with a shorter ttr to gain from it: a touch gives each its own again. [More](README.md#jobs-that-outlast-their-ttr).
+* `config.logger`, such as `Rails.logger`, is where those warnings go. Without one they go to standard error.
 
 ## 0.19.0 (December 15 2026)
 

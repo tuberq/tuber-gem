@@ -106,6 +106,233 @@ describe Tuber::Jobs do
     end
   end # touch_all
 
+  describe "for #keep_alive" do
+    before do
+      @kept_tube = @beanstalk.tubes.find('keep_alive_tube')
+      @beanstalk.tubes.watch! 'keep_alive_tube'
+      @jobs = @beanstalk.jobs
+      @logged = []
+      logged = @logged
+      @logger = Object.new
+      @logger.define_singleton_method(:warn) { |message| logged << message }
+      Tuber.configuration.logger = @logger
+    end
+
+    after do
+      Tuber.configuration.logger = nil
+      cleanup_tubes!(['keep_alive_tube'])
+    end
+
+    def reserve_kept(ttr, count = 1)
+      count.times { |i| @kept_tube.put "kept #{i}", :ttr => ttr }
+      Array.new(count) { @beanstalk.tubes.reserve(2) }
+    end
+
+    it "should keep a job past its ttr, and return what the block does" do
+      job, = reserve_kept(2)
+      assert_equal :worked, @jobs.keep_alive(:every => 0.5, :max => 60) { sleep 3; :worked }
+
+      assert_equal 'reserved', job.stats.state
+      assert_equal 0, job.stats.timeouts
+      assert_empty @logged
+      job.delete
+    end
+
+    it "should keep every job of a batch, and not miss those settled meanwhile" do
+      jobs = reserve_kept(2, 4)
+      @jobs.keep_alive(:every => 0.5, :max => 60) do
+        sleep 1.2
+        jobs[0].delete
+        jobs[1].bury
+        jobs[2].release(:delay => 100)
+        sleep 2
+      end
+
+      assert_equal ['reserved', 0], [jobs[3].stats.state, jobs[3].stats.timeouts]
+      assert_empty @logged
+      jobs[3].delete
+    end
+
+    it "should stop after max, leaving the ttr to free the job and the block to finish" do
+      job, = reserve_kept(2)
+      other = Tuber.new(tuber_address)
+      state = nil
+      result = @jobs.keep_alive(:every => 0.4, :max => 1) do
+        sleep 4
+        state = other.jobs.find(job.id).stats
+        :finished
+      end
+
+      assert_equal :finished, result
+      assert_equal ['ready', 1], [state.state, state.timeouts]
+      assert_equal 1, @logged.size
+      assert_match(/stopped after its max of 1 seconds/, @logged.first)
+    ensure
+      other.close if other
+    end
+
+    it "should touch nothing once the block has returned or raised" do
+      job, = reserve_kept(60)
+      threads = Thread.list
+      @jobs.keep_alive(:every => 0.1, :max => 60) { sleep 0.25 }
+      assert_raises(KeyError) { @jobs.keep_alive(:every => 0.1, :max => 60) { raise KeyError } }
+
+      assert_empty Thread.list - threads
+      sent = record_commands
+      sleep 0.3
+      assert_empty sent
+      job.delete
+    end
+
+    it "should not wait for the next touch when the block is done" do
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @jobs.keep_alive(:every => 60, :max => 600) { sleep 0.1 } # time for the thread to wait
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 1
+    end
+
+    it "should send one touch-all for a batch" do
+      require_tuber!
+      jobs = reserve_kept(60, 3)
+      sent = record_commands
+      @jobs.keep_alive(:every => 0.2, :max => 60) { sleep 0.5 }
+      assert_equal ['touch-all'] * 2, sent
+      @beanstalk.connection.delete_batch(jobs.map(&:id))
+      assert_empty @beanstalk.connection.touch_held
+    end
+
+    it "should not say that jobs a close gave back are lost" do
+      reserve_kept(60)
+      @beanstalk.close
+      @beanstalk.connection.reconnect!
+      assert_empty @beanstalk.connection.touch_held
+    end
+
+    it "should touch each job on a server without touch-all" do
+      jobs = reserve_kept(2, 2)
+      refuse = Tuber::UnknownCommandError.new('UNKNOWN_COMMAND', 'touch-all')
+      without_touch_all = Module.new do
+        define_method(:transmit) do |command, **options|
+          raise refuse if command == 'touch-all'
+
+          options.empty? ? super(command) : super(command, **options)
+        end
+      end
+      @beanstalk.connection.singleton_class.prepend(without_touch_all)
+      @jobs.keep_alive(:every => 0.5, :max => 60) { sleep 1.2; jobs[0].delete; sleep 1.8 }
+
+      assert_equal ['reserved', 0], [jobs[1].stats.state, jobs[1].stats.timeouts]
+      assert_empty @logged
+      jobs[1].delete
+    end
+
+    it "should say so once when a job is lost, and keep the others" do
+      lost, kept = reserve_kept(1).first, nil
+      @jobs.keep_alive(:every => 2.2, :max => 60) do
+        kept = reserve_kept(60).first
+        sleep 5
+      end
+
+      assert_equal 1, @logged.size, @logged.inspect
+      assert_match(/lost job #{lost.id}, /, @logged.first)
+      assert_equal 'reserved', kept.stats.state
+      kept.delete
+    end
+
+    it "should still say so when the connection drops while it's finding out which" do
+      lost = reserve_kept(1).first
+      kept = reserve_kept(60).first
+      dropped = false
+      @beanstalk.connection.singleton_class.prepend(Module.new do
+        define_method(:transmit) do |command, **options|
+          if command == "touch #{kept.id}" && !dropped
+            dropped = true
+            raise EOFError
+          end
+          options.empty? ? super(command) : super(command, **options)
+        end
+      end)
+      @jobs.keep_alive(:every => 2.2, :max => 60) { sleep 5 }
+
+      assert dropped
+      assert_equal 1, @logged.size, @logged.inspect
+      assert_match(/lost job #{lost.id}, /, @logged.first)
+      kept.delete
+    end
+
+    it "should not say a job is lost that the caller was told of already" do
+      job, = reserve_kept(1)
+      taker = Tuber.new(tuber_address)
+      taker.tubes.watch!('keep_alive_tube')
+      taken = taker.tubes.reserve(5)
+      assert_equal job.id, taken.id
+      assert_raises(Tuber::NotFoundError) { job.delete }
+
+      @jobs.keep_alive(:every => 0.1, :max => 60) { sleep 0.25 }
+      assert_empty @logged
+    ensure
+      taker.close if taker
+    end
+
+    it "should go on after a touch that failed" do
+      job, = reserve_kept(2)
+      connection = @beanstalk.connection
+      touch_held = connection.method(:touch_held)
+      tries = 0
+      connection.define_singleton_method(:touch_held) do
+        tries += 1
+        raise Tuber::NotConnected, 'down' if tries == 1
+
+        touch_held.call
+      end
+      @jobs.keep_alive(:every => 0.5, :max => 60) { sleep 3 }
+
+      assert_operator tries, :>, 2
+      assert_equal ['reserved', 0], [job.stats.state, job.stats.timeouts]
+      job.delete
+    end
+
+    it "should let the block use the client meanwhile" do
+      job, = reserve_kept(60)
+      @jobs.keep_alive(:every => 0.01, :max => 60) do
+        100.times { |i| assert_equal "body #{i}", @jobs.find(@kept_tube.put("body #{i}")[:id]).body }
+      end
+      assert_empty @logged
+      job.delete
+    end
+
+    it "should warn on standard error without a logger" do
+      Tuber.configuration.logger = nil
+      _, err = capture_io { @jobs.keep_alive(:every => 0.1, :max => 0.2) { sleep 0.4 } }
+      assert_match(/\A\[tuber\] keep_alive stopped after its max/, err)
+    end
+
+    it "should need every and max, and not run the block without them" do
+      assert_raises(ArgumentError) { @jobs.keep_alive(:every => 30) { flunk } }
+      assert_raises(ArgumentError) { @jobs.keep_alive(:max => 30) { flunk } }
+      [0, -1, nil, '30', Float::INFINITY, Float::NAN].each do |seconds|
+        assert_raises(ArgumentError) { @jobs.keep_alive(:every => seconds, :max => 60) { flunk } }
+        assert_raises(ArgumentError) { @jobs.keep_alive(:every => 1, :max => seconds) { flunk } }
+      end
+    end
+
+    it "should refuse a max that isn't over every, as when they're swapped" do
+      assert_raises(ArgumentError) { @jobs.keep_alive(:every => 3600, :max => 30) { flunk } }
+      assert_raises(ArgumentError) { @jobs.keep_alive(:every => 30, :max => 30) { flunk } }
+    end
+
+    it "should leave no thread when a Timeout ends the wait for a touch that's stuck" do
+      threads = Thread.list
+      stuck = Queue.new
+      @beanstalk.connection.define_singleton_method(:touch_held) { stuck.pop; [] }
+      assert_raises(Timeout::Error) do
+        Timeout.timeout(0.5) { @jobs.keep_alive(:every => 0.1, :max => 60) { sleep 0.2 } }
+      end
+      stuck << true
+      sleep 0.2
+      assert_empty((Thread.list - threads).select { |t| t.backtrace.to_s.include?('keep_alive') })
+    end
+  end # keep_alive
+
   describe "for #register!" do
     before do
       $foo = 0
@@ -195,33 +422,6 @@ describe Tuber::Jobs do
       cleanup_tubes!(['tube-hyphen-x'])
     end
   end # process! on a hyphenated tube
-
-  describe "for process! with touch_every" do
-    it "should keep a job whose handler outlasts its ttr" do
-      cleanup_tubes!(['tube_touched'])
-      @jobs.register('tube_touched') do |job|
-        sleep 3 if job.body == 'slow'
-        raise Tuber::AbortProcessingError if job.body == 'stop'
-      end
-      tube = @beanstalk.tubes.find('tube_touched')
-      slow = tube.put('slow', :ttr => 2, :pri => 1)[:id]
-      tube.put('stop', :pri => 2)
-      sent = record_commands
-
-      Timeout.timeout(10) { @jobs.process!(:touch_every => 0.5) }
-
-      assert_includes sent, "touch #{slow}"
-      assert_includes sent, "delete #{slow}"
-      assert_nil @jobs.find(slow)
-    end
-
-    it "should refuse an interval that isn't a number over 0 before reserving a job" do
-      @jobs.register('tube_touched') { |_| flunk }
-      @beanstalk.tubes.find('tube_touched').put('foo')
-      assert_raises(ArgumentError) { @jobs.process!(:touch_every => 0) }
-      assert_equal 1, @beanstalk.tubes.find('tube_touched').stats.current_jobs_ready
-    end
-  end # process! with touch_every
 
   # What a job the loop buried says it was buried for.
   describe "for process! and the reason for a bury" do

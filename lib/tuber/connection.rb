@@ -183,6 +183,11 @@ class Tuber
       @address = address || _host_from_env || Tuber.configuration.tuber_url
       @mutex = Mutex.new
       @closed = false
+      # The ids of the jobs the client was given and hasn't settled, so far as
+      # it knows: a Hash for its keys. A Session's are those the server says it
+      # has, and only where there are sessions, so a job lost while the
+      # connection was down isn't in them (see #touch_held).
+      @held = {}
       @tube_used = 'default'
       @tubes_watched = ['default']
       @tube_weights = {}
@@ -229,17 +234,56 @@ class Tuber
           _prepare_to_reserve if reserves
           _write(command + "\r\n", read_timeout: _read_timeout_for(command))
           res = _read_line
-          response = parse_response(command, res)
+          begin
+            response = parse_response(command, res)
+          rescue NotFoundError
+            @held.delete(job_id) if settles # the caller hears it's not its own
+            raise
+          end
           _remember_reserve_meta(response) if verb == 'reserve-meta'
-          @session&.reserved(response[:id]) if reserves
-          @session&.settled(job_id) if settles
+          _reserved(response[:id]) if reserves
+          _settled(job_id) if settles
           response
         end
       end
     rescue IOError, SystemCallError
       raise unless verb == 'delete' && _delete_got_in?(job_id)
 
+      @mutex.synchronize { @held.delete(job_id) }
       { status: 'DELETED' }
+    end
+
+    # Touches every job the client holds, for Tuber::Jobs#keep_alive, and finds
+    # those it has lost: their ttr ran out, or the connection dropped with no
+    # session to keep them. Each is returned once.
+    #
+    # It's one touch-all, unless that counts fewer jobs than the client was
+    # given and hasn't settled. Then each is touched by its id, to learn which
+    # are gone. beanstalkd and tuber before 0.12 have no touch-all, so there
+    # it's always a touch for each.
+    #
+    # @return [Array<String>] The ids of the jobs lost since the last time
+    # @raise As #transmit does. The rest haven't been touched.
+    # @api private
+    def touch_held
+      count =
+        begin
+          transmit('touch-all')[:id].to_i
+        rescue UnknownCommandError
+          0
+        end
+      held = @mutex.synchronize { @held.keys }
+      return [] if count >= held.size
+
+      gone = held.select do |id|
+        transmit("touch #{id}")
+        false
+      rescue NotFoundError
+        true
+      end
+      # Not lost if another thread settled it since the ids were read. And only
+      # now, so that those found before a touch that raises are found again.
+      @mutex.synchronize { gone.select { |id| @held.delete(id) } }
     end
 
     # Reserves a batch of jobs atomically.
@@ -287,7 +331,7 @@ class Tuber
             res[:reserve_stats] = stats if stats
             res
           end
-          @session&.reserved(*jobs.map { |job| job[:id] })
+          _reserved(*jobs.map { |job| job[:id] })
           jobs
         end
       end
@@ -509,6 +553,7 @@ class Tuber
         @session.quit
         @session.start_over
       end
+      @held.clear
       _drop_socket
     end
 
@@ -910,6 +955,19 @@ class Tuber
       _reconnect(tries: _connect_tries, retry_interval: config.connect_retry_interval)
     end
 
+    # Records jobs the server gave the client. Callers hold the mutex.
+    def _reserved(*ids)
+      ids.each { |id| @held[id] = true }
+      @session&.reserved(*ids)
+    end
+
+    # Records jobs the client deleted, released or buried. Callers hold the
+    # mutex.
+    def _settled(*ids)
+      ids.each { |id| @held.delete(id) }
+      @session&.settled(*ids)
+    end
+
     # Whether a delete whose answer was lost had got in, which the server can
     # say once the connection is back in a session: the job isn't there. One
     # that is there is left alone, as it may be another by the same id, on a
@@ -988,7 +1046,7 @@ class Tuber
 
           raise UnexpectedResponse.from_status(status, cmd) unless status == "DELETED_BATCH"
 
-          @session&.settled(*ids)
+          _settled(*ids)
           { deleted: deleted.to_i, not_found: not_found.to_i }
         end
       end
