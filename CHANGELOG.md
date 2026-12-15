@@ -4,6 +4,14 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+For Tuber 0.30.0: connecting over HTTP, so that a proxy such as Caddy can
+stand in front of tuber and add TLS.
+
+* `Tuber.new('https://queue.example.com')`, or such a `TUBER_URL`, connects through a proxy that adds TLS, and `http://` to one that doesn't or to Tuber 0.30.0's `--http-port` itself. The port is 80 or 443 unless given, and a path replaces `/tuber`. Certificates are checked, against the system's authorities or those in `SSL_CERT_FILE`. A restart of the proxy or of tuber behind it is ridden out as one of tuber's is. There's no way to send a credential yet. An address of this kind that can't be connected to raises `Tuber::NotConnected` as any other does, and when the server answered with something else its `cause` is a `Tuber::NotUpgraded`, with the HTTP `status`. [More](README.md#http-and-tls).
+* Fix puts being lost without an error when the address is an HTTP port, such as tuber's `--metrics-port` or Tuber 0.30.0's `--http-port`. The gem took any first word it didn't know as success, so the `HTTP/1.1 400 Bad Request` such a port answers a command with made `put` and `put_batch` return as if the jobs had got in. Every command now raises `Tuber::NotConnected`, saying it's an HTTP port. A reply cut off partway by a lost connection was taken the same way, and is now an `EOFError`, as a connection lost before its reply is.
+
 ## 0.18.0 (December 11 2026)
 
 For Tuber 0.25.0 to 0.28.0: stats-tube's histograms come as Hashes, and

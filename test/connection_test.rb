@@ -3,6 +3,7 @@
 # test/connection_test.rb
 
 require File.expand_path('../test_helper', __FILE__)
+require File.expand_path('../outage_proxy', __FILE__)
 require 'tmpdir'
 
 # Logs the port of every TCPSocket.new while $connects is an Array, and stalls
@@ -17,105 +18,6 @@ TCPSocket.singleton_class.prepend(Module.new do
     kw.empty? ? super(*args, &block) : super(*args, **kw, &block)
   end
 end)
-
-# Stands between a client and the real server, so a test can take the server
-# away and bring it back on the same port: #stop closes the listener and every
-# connection through it, so connects are refused, as when the server is down;
-# #start listens again. #drop_next accepts connections only to close them, as
-# a Docker port forward does while its container restarts.
-class OutageProxy
-  # How many connections reached the server, and how many were dropped.
-  attr_reader :port, :accepted, :dropped
-
-  def initialize(upstream_host, upstream_port)
-    @upstream = [upstream_host, upstream_port]
-    @port = nil
-    @accepted = 0
-    @dropped = 0
-    @to_drop = 0
-    start
-  end
-
-  # Closes the next +count+ connections as soon as they're accepted.
-  def drop_next(count)
-    @to_drop = count
-  end
-
-  def start
-    @listener = listen
-    @sockets = []
-    @acceptor = Thread.new do
-      loop do
-        client = @listener.accept
-        if @to_drop > 0
-          @to_drop -= 1
-          @dropped += 1
-          client.close
-          next
-        end
-        upstream = TCPSocket.new(*@upstream)
-        @accepted += 1
-        @sockets.push(client, upstream)
-        [[client, upstream], [upstream, client]].each do |from, to|
-          Thread.new do
-            IO.copy_stream(from, to)
-          rescue IOError, SystemCallError
-            nil
-          ensure
-            to.close rescue nil
-          end
-        end
-      end
-    rescue IOError, SystemCallError
-      nil # the listener was closed
-    end
-  end
-
-  def stop
-    @listener.close
-    @acceptor.join
-    # On Linux, a close doesn't reach the other end while a thread is reading
-    # from the socket, as the copying ones are. A shutdown does.
-    @sockets.each { |socket| socket.shutdown rescue nil }
-    @sockets.each { |socket| socket.close rescue nil }
-  end
-
-  private
-
-  def listen
-    listener = TCPServer.new('127.0.0.1', @port || 0)
-    @port = listener.addr[1]
-    listener
-  end
-end
-
-# An OutageProxy on a Unix socket, so the tests of `unix:` addresses run
-# whatever the server under test listens on. #stop removes the socket's file,
-# as tuber does when it's shut down; #crash leaves it, as a killed one does.
-class UnixOutageProxy < OutageProxy
-  attr_reader :path
-
-  def initialize(path, upstream_host, upstream_port)
-    @path = path
-    super(upstream_host, upstream_port)
-  end
-
-  def stop
-    crash
-    File.delete(@path)
-  end
-
-  def crash
-    OutageProxy.instance_method(:stop).bind(self).call
-  end
-
-  private
-
-  def listen
-    File.delete(@path) if File.exist?(@path)
-    UNIXServer.new(@path)
-  end
-end
 
 describe Tuber::Connection do
 
@@ -1011,6 +913,75 @@ describe Tuber::Connection do
       assert_equal "Connection to beanstalk '#{bc.host}:#{bc.port}' is closed!", err.message
     end
   end # NotConnected messages
+
+  # What comes back isn't always a reply. A first word the connection doesn't
+  # know is taken for success, so these used to be too: a put to tuber's HTTP
+  # port was reported as done, and the job was gone.
+  describe 'for an answer that is not a reply' do
+    # Answers the first line of each connection with +answer+ and closes it,
+    # as tuber's HTTP port does a command. Returns its address.
+    def start_answering(answer)
+      @server = TCPServer.new('127.0.0.1', 0)
+      @answering = Thread.new do
+        loop do
+          client = @server.accept
+          client.readline
+          client.write(answer)
+          client.close
+        rescue EOFError, SystemCallError
+          nil # a connection that sent nothing
+        end
+      rescue IOError
+        nil # closed by the test
+      end
+      "127.0.0.1:#{@server.addr[1]}"
+    end
+
+    after do
+      @client.close if @client
+      @server.close if @server
+      @answering.join if @answering
+    end
+
+    http = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 16\r\n" \
+           "Connection: close\r\n\r\n400 Bad Request\n"
+    {
+      'put'                       => ->(client) { client.tubes['default'].put('a job') },
+      'put to a tube not yet used' => ->(client) { client.tubes['orders'].put('a job') },
+      'put_batch'                 => ->(client) { client.tubes['orders'].put_batch([['a job']]) },
+      'reserve'                   => ->(client) { client.tubes.reserve(1) },
+      'reserve_batch'             => ->(client) { client.connection.reserve_batch(2) },
+      'delete_batch'              => ->(client) { client.connection.delete_batch([1]) },
+      'stats'                     => ->(client) { client.stats.version },
+      'schedules.list'            => ->(client) { client.schedules.list },
+    }.each do |name, command|
+      it "raises NotConnected for a #{name} answered in HTTP, every time" do
+        @client = Tuber.new(start_answering(http))
+
+        # The second is on a new connection, and must not read what's left of
+        # the first answer as its reply.
+        2.times do
+          err = assert_raises(Tuber::NotConnected) { command.call(@client) }
+          assert err.message.start_with?("Connection to beanstalk '#{@client.connection.address}' is closed!"), err.message
+          assert_includes err.message, '"HTTP/1.1 400 Bad Request"'
+          assert_includes err.message, "give it as http://#{@client.connection.address}"
+        end
+      end
+    end
+
+    it "says none of a put_batch's jobs are in doubt, as none was sent" do
+      @client = Tuber.new(start_answering(http))
+      err = assert_raises(Tuber::NotConnected) { @client.tubes['orders'].put_batch([['a'], ['b']]) }
+      assert_kind_of Tuber::PutBatchFailure, err
+      assert_equal [[], 0], [err.inserted, err.in_doubt]
+    end
+
+    it "doesn't take a reply cut off partway for a whole one" do
+      @client = Tuber.new(start_answering('INSER'))
+      err = assert_raises(EOFError) { @client.tubes['default'].put('a job') }
+      assert_match(/partway through a reply/, err.message)
+    end
+  end # not a reply
 
   describe 'for a unix: address' do
     before do

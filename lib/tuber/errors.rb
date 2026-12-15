@@ -3,6 +3,32 @@
 class Tuber
   # Raises when a beanstalkd instance is no longer accessible.
   class NotConnected < RuntimeError; end
+
+  # Why an http:// or https:// address couldn't be connected to, when there was
+  # an answer but not a switch to tuber's protocol. It's the +cause+ of the
+  # Tuber::NotConnected raised.
+  #
+  # @example
+  #   rescue Tuber::NotConnected => e
+  #     e.cause.status if e.cause.is_a?(Tuber::NotUpgraded) # => 502
+  class NotUpgraded < IOError
+    # @!attribute status
+    #   @return [Integer, nil] the HTTP status, nil if it didn't answer in HTTP
+    attr_reader :status
+
+    def initialize(status, message)
+      @status = status
+      super(message)
+    end
+
+    # Whether trying again gets the same answer, until someone changes the
+    # address or what it's allowed: it refused the client, or isn't an HTTP
+    # port. Any other answer can be a proxy or a server that's starting.
+    def permanent?
+      [nil, 401, 403].include?(status)
+    end
+  end
+
   # Raises when the tube name specified is invalid.
   class InvalidTubeName < RuntimeError; end
   # Raises when a job has not been reserved properly.

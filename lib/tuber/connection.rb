@@ -2,8 +2,12 @@
 
 require 'yaml'
 require 'socket'
+require 'timeout'
 
 class Tuber
+  # Loads openssl, which only an https:// address needs.
+  autoload :TlsSocket, 'tuber/tls_socket'
+
   # Represents a connection to a beanstalkd instance.
   class Connection
 
@@ -26,7 +30,7 @@ class Tuber
     #  @example
     #    @conn.port # => "11300"
     # @!attribute connection
-    #   @return [TCPSocket, UNIXSocket] returns connection object
+    #   @return [TCPSocket, UNIXSocket, Tuber::TlsSocket] returns connection object
     attr_reader :address, :host, :port, :connection
 
     # @!attribute tubes_watched
@@ -58,6 +62,11 @@ class Tuber
     # What an address that's the path of a Unix socket starts with, as in
     # tuber's and beanstalkd's `-l unix:<path>`.
     UNIX_PREFIX = 'unix:'
+
+    # Seconds an http:// or https:// address has, once connected to, to start
+    # TLS and answer the upgrade. Without a limit a proxy that takes the
+    # connection and never answers would hold the caller for good.
+    UPGRADE_TIMEOUT = 10
 
     # Commands that must not be retransmitted after a dropped connection.
     # The socket dying between write and readline leaves the first send's
@@ -133,12 +142,15 @@ class Tuber
     # Initializes new connection.
     #
     # @param [String] address beanstalkd instance address: a host, with or
-    #   without a port, or `unix:` and the path of a Unix socket. A relative
-    #   path is relative to the directory the process is in now.
+    #   without a port; `unix:` and the path of a Unix socket, a relative one
+    #   being relative to the directory the process is in now; or
+    #   `http[s]://host[:port][/path]`, for tuber's --http-port or a proxy in
+    #   front of it
     # @example
     #   Tuber::Connection.new('127.0.0.1')
     #   Tuber::Connection.new('127.0.0.1:11300')
     #   Tuber::Connection.new('unix:/run/tuber.sock')
+    #   Tuber::Connection.new('https://queue.example.com')
     #
     #   ENV['TUBER_URL'] = '127.0.0.1:11300'
     #   @b = Tuber.new
@@ -193,7 +205,7 @@ class Tuber
 
           _ask_for_reserve_meta if RESERVE_COMMANDS.include?(verb)
           _write(command + "\r\n", read_timeout: _read_timeout_for(command))
-          res = connection.readline
+          res = _read_line
           response = parse_response(command, res)
           _remember_reserve_meta(response) if verb == 'reserve-meta'
           response
@@ -228,7 +240,7 @@ class Tuber
           _ask_for_reserve_meta
           _write(cmd + "\r\n", read_timeout: _read_timeout_for(cmd))
 
-          header = connection.readline.chomp
+          header = _read_line.chomp
           status, actual_count_str = header.split(/\s/, 2)
 
           raise UnexpectedResponse.from_status(status, cmd) unless status == "RESERVED_BATCH"
@@ -237,7 +249,7 @@ class Tuber
           # that raises partway would leave the rest of the reply unread, to
           # be read as the replies to later commands.
           frames = Array.new(actual_count_str.to_i) do
-            _, job_id, bytes_str, *fields = connection.readline.chomp.split(/\s/)
+            _, job_id, bytes_str, *fields = _read_line.chomp.split(/\s/)
             [job_id, _read_body(bytes_str.to_i, cmd), fields]
           end
           frames.map do |job_id, body, fields|
@@ -394,7 +406,7 @@ class Tuber
           _raise_not_connected! unless connection
 
           _write(command + "\r\n")
-          status, bytes = connection.readline.chomp.split(/\s/, 2)
+          status, bytes = _read_line.chomp.split(/\s/, 2)
           raise UnexpectedResponse.from_status(status, command) unless status == 'OK'
 
           _read_body(bytes.to_i, command).force_encoding(Encoding::UTF_8)
@@ -515,7 +527,7 @@ class Tuber
     #  @conn.inspect
     #
     def to_s
-      return "#<Tuber::Connection address=#{address.inspect}>" unless host
+      return "#<Tuber::Connection address=#{address.inspect}>" if @http || !host
 
       "#<Tuber::Connection host=#{host.inspect} port=#{port.inspect}>"
     end
@@ -581,7 +593,7 @@ class Tuber
 
     # Establish a connection based on beanstalk address.
     #
-    # @return [TCPSocket, UNIXSocket] connection for specified address.
+    # @return [TCPSocket, UNIXSocket, Tuber::TlsSocket] connection for specified address.
     # @raise [Tuber::NotConnected] Could not connect to specified beanstalkd instance.
     # @example
     #  establish_connection('localhost:3005')
@@ -589,7 +601,14 @@ class Tuber
     def establish_connection
       @address = address.first if address.is_a?(Array)
       unix = address.start_with?(UNIX_PREFIX)
-      socket = unix ? _open_unix_socket : _open_tcp_socket
+      socket = if unix
+        _open_unix_socket
+      elsif HttpAddress.match?(address)
+        _open_http_socket
+      else
+        host, port = address.split(':')
+        _open_tcp_socket(host, port || DEFAULT_PORT)
+      end
 
       begin
         # Over a Unix socket there's no network to lose the server to.
@@ -750,7 +769,29 @@ class Tuber
       frame = "#{command}\r\n".b
       frame << body.b << "\r\n" if body
       _write(frame)
-      connection.readline.chomp
+      _read_line.chomp
+    end
+
+    # Reads one line of a reply. Every line goes through here, since what comes
+    # back isn't always one, and a first word that isn't a known error is taken
+    # for success: a put would be reported as done that no queue ever had.
+    # Callers hold the mutex.
+    #
+    # @return [String] The line with its CRLF
+    # @raise [EOFError] The connection closed partway through the line, or
+    #   before it
+    # @raise [Tuber::NotConnected] The server answers in HTTP, as tuber's
+    #   --http-port and --metrics-port do. It closes after that, so the socket
+    #   is dropped.
+    def _read_line
+      line = connection.readline
+      raise EOFError, "the connection closed partway through a reply" unless line.end_with?("\n")
+      return line unless line.start_with?('HTTP/')
+
+      _drop_socket
+      instead = host ? "give it as http://#{host}:#{port}" : "give the queue's own"
+      _raise_not_connected!(UnexpectedResponse.new(line[/\S+/], nil,
+        "it answered #{line.chomp.inspect}: that's an HTTP port's address, so #{instead}"))
     end
 
     # Reads a reply's body of +bytes+ and the CRLF after it. Callers hold the
@@ -802,7 +843,7 @@ class Tuber
     # @return [Hash{Symbol => Integer, nil}]
     def _read_batch_limits
       _write("stats\r\n")
-      stats = parse_response('stats', connection.readline)[:body]
+      stats = parse_response('stats', _read_line)[:body]
       stats = {} unless stats.is_a?(Hash)
       BATCH_LIMIT_FIELDS.to_h do |key, field|
         value = stats[field]
@@ -821,7 +862,7 @@ class Tuber
           cmd = "delete-batch #{ids.join(' ')}"
           _write(cmd + "\r\n")
 
-          res = connection.readline.chomp
+          res = _read_line.chomp
           status, deleted, not_found = res.split(/\s/)
 
           raise UnexpectedResponse.from_status(status, cmd) unless status == "DELETED_BATCH"
@@ -906,7 +947,7 @@ class Tuber
           chunk.each { |args, body| frame << args.b << "\r\n" << body.b << "\r\n" }
           _write(frame)
 
-          header = connection.readline.chomp
+          header = _read_line.chomp
           status, count = header.split(' ', 2)
           # A reply other than INSERTED_BATCH refuses the whole chunk: a
           # BAD_FORMAT or JOB_TOO_BIG frame, or in strict mode an
@@ -926,7 +967,7 @@ class Tuber
           # One line per job tried. Every line but the last is INSERTED: the
           # server stops at the first refusal. The last can be a refusal even
           # when count is the chunk's size, so its status decides, not count.
-          lines = Array.new(count) { connection.readline.chomp }
+          lines = Array.new(count) { _read_line.chomp }
           refusal = lines.pop unless lines.last.start_with?('INSERTED ')
           accepted = lines.map do |line|
             unless line.start_with?('INSERTED ')
@@ -1044,10 +1085,9 @@ class Tuber
       connection.timeout = read_timeout if IO_TIMEOUTS
     end
 
-    # @return [TCPSocket] A connection to the address's host and port
-    def _open_tcp_socket
-      match = address.split(':')
-      @host, @port = match[0], Integer(match[1] || DEFAULT_PORT)
+    # @return [TCPSocket] A connection to +host+ and +port+
+    def _open_tcp_socket(host, port)
+      @host, @port = host, Integer(port)
 
       tcp_opts = { connect_timeout: config.connect_timeout, resolv_timeout: config.resolv_timeout }.compact
 
@@ -1056,6 +1096,26 @@ class Tuber
       else
         TCPSocket.new(@host, @port)
       end
+    end
+
+    # Connects to an http:// or https:// address, up to where the protocol
+    # starts.
+    #
+    # @return [TCPSocket, Tuber::TlsSocket]
+    # @raise [Tuber::NotUpgraded] It answered, but not with the upgrade
+    def _open_http_socket
+      @http = HttpAddress.new(address)
+      socket = _open_tcp_socket(@http.host, @http.port)
+      begin
+        Timeout.timeout(UPGRADE_TIMEOUT, Errno::ETIMEDOUT, "no answer to the upgrade in #{UPGRADE_TIMEOUT} seconds") do
+          socket = TlsSocket.start(socket, @http.host) if @http.tls?
+          @http.upgrade(socket)
+        end
+        upgraded = true
+      ensure
+        (socket.close rescue nil) unless upgraded
+      end
+      socket
     end
 
     # Makes a relative path absolute first, so that a reconnect finds the same
@@ -1254,7 +1314,7 @@ class Tuber
         rescue *CONNECT_ERRORS, IOError => ex
           _drop_socket
           tries -= 1
-          _raise_not_connected!(ex) if tries <= 0
+          _raise_not_connected!(ex) if tries <= 0 || (ex.is_a?(NotUpgraded) && ex.permanent?)
           sleep(retry_interval || DEFAULT_RETRY_INTERVAL)
         rescue StandardError => ex
           _drop_socket
@@ -1301,7 +1361,9 @@ class Tuber
     # @param [Exception, nil] cause The error that stopped the connect
     # @raise [Tuber::NotConnected] Beanstalkd is no longer connected
     def _raise_not_connected!(cause = nil)
-      message = "Connection to beanstalk '#{@host ? "#{@host}:#{@port}" : @address}' is closed!"
+      # An address that couldn't be read may have a password in it.
+      server = @http || (@host ? "#{@host}:#{@port}" : @address.to_s.sub(%r{//.*@}, '//...@'))
+      message = "Connection to beanstalk '#{server}' is closed!"
       message += " (#{cause.class}: #{cause.message})" if cause && !cause.is_a?(Tuber::NotConnected)
       raise Tuber::NotConnected, message
     end
