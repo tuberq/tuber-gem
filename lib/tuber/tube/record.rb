@@ -4,7 +4,7 @@ class Tuber
   # Beanstalk tube which contains jobs which can be inserted, reserved, et al.
   class Tube
 
-    # What Tuber up to 0.31.0 calls some of #stats, and their names after it.
+    # What Tuber up to 0.30.0 calls some of #stats, and their names after it.
     RENAMED_STATS = %w[ready reserved delayed buried deleted].to_h do |state|
       ["total_idp_dedups_#{state}", "total_deduped_#{state}"]
     end.freeze
@@ -365,7 +365,7 @@ class Tuber
     #
     # +total_deduped_ready+, +_reserved+, +_delayed+, +_buried+ and +_deleted+
     # count the puts that queued nothing because a job had their `idp:` key, by
-    # that job's state. Tuber up to 0.31.0 calls them +total_idp_dedups_*+.
+    # that job's state. Tuber up to 0.30.0 calls them +total_idp_dedups_*+.
     #
     # @return [Tuber::StatStruct] Struct of tube related values
     # @example
