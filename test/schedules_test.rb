@@ -271,6 +271,27 @@ describe Tuber::Schedules do
       assert_equal 0, stats.buried_streak
     end
 
+    it "reads times whether the server quotes them or not" do
+      # Tuber quotes them after 0.30.0, and left them bare up to it.
+      ['%s', '"%s"'].each do |as_sent|
+        times = { "synced-at" => "2026-12-15T13:00:00+00:00", "next-fire" => "2026-12-16T02:00:00+11:00",
+                  "next-fire-2" => "2026-12-17T02:00:00+11:00", "next-fire-3" => "2026-12-18T02:00:00+11:00" }
+        reply = times.map { |key, time| "#{key}: #{format(as_sent, time)}\n" }.join
+        @beanstalk.connection.stubs(:transmit_raw).with("stats-schedule #{@owner} nightly")
+              .returns(%(---\nname: "nightly"\n#{reply}last-fire: ""\ntotal-fires: 3\n))
+
+        stats = @schedules.stats(@owner, "nightly")
+
+        times.each do |key, time|
+          assert_equal Time.iso8601(time), stats[key], "#{key} sent as #{format(as_sent, time)}"
+          assert_equal Time.iso8601(time).utc_offset, stats[key].utc_offset
+        end
+        assert_nil stats.last_fire
+        assert_equal "nightly", stats.name
+        assert_equal 3, stats.total_fires
+      end
+    end
+
     it "returns nil for an entry it doesn't hold" do
       assert_nil @schedules.stats(@owner, "nope")
     end
