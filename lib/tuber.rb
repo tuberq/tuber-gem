@@ -2,7 +2,7 @@
 
 require 'thread' unless defined?(Mutex)
 
-%w(version configuration errors reply_body connection tube job stats schedules cons rates capacity).each do |f|
+%w(version configuration errors reply_body http_address connection tube job stats schedules cons rates capacity).each do |f|
   require "tuber/#{f}"
 end
 
@@ -14,11 +14,13 @@ class Tuber
 
   # Initialize new instance of Tuber
   #
-  # @param [String] address in the form "host:port", or "unix:path" for a
-  #   server listening on a Unix socket
+  # @param [String] address in the form "host:port", "unix:path" for a server
+  #   listening on a Unix socket, or "http://host" or "https://host" for
+  #   tuber's --http-port or a proxy in front of it
   # @example
   #   Tuber.new('127.0.0.1:11300')
   #   Tuber.new('unix:/run/tuber.sock')
+  #   Tuber.new('https://queue.example.com')
   #
   #   ENV['TUBER_URL'] = '127.0.0.1:11300'
   #   @b = Tuber.new

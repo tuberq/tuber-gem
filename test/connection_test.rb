@@ -3,6 +3,7 @@
 # test/connection_test.rb
 
 require File.expand_path('../test_helper', __FILE__)
+require File.expand_path('../outage_proxy', __FILE__)
 require 'tmpdir'
 
 # Logs the port of every TCPSocket.new while $connects is an Array, and stalls
@@ -17,105 +18,6 @@ TCPSocket.singleton_class.prepend(Module.new do
     kw.empty? ? super(*args, &block) : super(*args, **kw, &block)
   end
 end)
-
-# Stands between a client and the real server, so a test can take the server
-# away and bring it back on the same port: #stop closes the listener and every
-# connection through it, so connects are refused, as when the server is down;
-# #start listens again. #drop_next accepts connections only to close them, as
-# a Docker port forward does while its container restarts.
-class OutageProxy
-  # How many connections reached the server, and how many were dropped.
-  attr_reader :port, :accepted, :dropped
-
-  def initialize(upstream_host, upstream_port)
-    @upstream = [upstream_host, upstream_port]
-    @port = nil
-    @accepted = 0
-    @dropped = 0
-    @to_drop = 0
-    start
-  end
-
-  # Closes the next +count+ connections as soon as they're accepted.
-  def drop_next(count)
-    @to_drop = count
-  end
-
-  def start
-    @listener = listen
-    @sockets = []
-    @acceptor = Thread.new do
-      loop do
-        client = @listener.accept
-        if @to_drop > 0
-          @to_drop -= 1
-          @dropped += 1
-          client.close
-          next
-        end
-        upstream = TCPSocket.new(*@upstream)
-        @accepted += 1
-        @sockets.push(client, upstream)
-        [[client, upstream], [upstream, client]].each do |from, to|
-          Thread.new do
-            IO.copy_stream(from, to)
-          rescue IOError, SystemCallError
-            nil
-          ensure
-            to.close rescue nil
-          end
-        end
-      end
-    rescue IOError, SystemCallError
-      nil # the listener was closed
-    end
-  end
-
-  def stop
-    @listener.close
-    @acceptor.join
-    # On Linux, a close doesn't reach the other end while a thread is reading
-    # from the socket, as the copying ones are. A shutdown does.
-    @sockets.each { |socket| socket.shutdown rescue nil }
-    @sockets.each { |socket| socket.close rescue nil }
-  end
-
-  private
-
-  def listen
-    listener = TCPServer.new('127.0.0.1', @port || 0)
-    @port = listener.addr[1]
-    listener
-  end
-end
-
-# An OutageProxy on a Unix socket, so the tests of `unix:` addresses run
-# whatever the server under test listens on. #stop removes the socket's file,
-# as tuber does when it's shut down; #crash leaves it, as a killed one does.
-class UnixOutageProxy < OutageProxy
-  attr_reader :path
-
-  def initialize(path, upstream_host, upstream_port)
-    @path = path
-    super(upstream_host, upstream_port)
-  end
-
-  def stop
-    crash
-    File.delete(@path)
-  end
-
-  def crash
-    OutageProxy.instance_method(:stop).bind(self).call
-  end
-
-  private
-
-  def listen
-    File.delete(@path) if File.exist?(@path)
-    UNIXServer.new(@path)
-  end
-end
 
 describe Tuber::Connection do
 
@@ -1062,7 +964,7 @@ describe Tuber::Connection do
           err = assert_raises(Tuber::NotConnected) { command.call(@client) }
           assert err.message.start_with?("Connection to beanstalk '#{@client.connection.address}' is closed!"), err.message
           assert_includes err.message, '"HTTP/1.1 400 Bad Request"'
-          assert_includes err.message, "that's an HTTP port"
+          assert_includes err.message, "give it as http://#{@client.connection.address}"
         end
       end
     end

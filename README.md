@@ -116,6 +116,45 @@ connects first. The system limits the path to about 100 bytes, counting that
 directory. The timeouts for connecting and the keepalive settings are TCP's, and
 do nothing on a Unix socket.
 
+#### HTTP and TLS
+
+An `http://` or `https://` address connects over HTTP, which a Tuber 0.30.0
+started with `--http-port` takes. The connection starts as an HTTP request and
+then carries the ordinary protocol, so everything works as it does over TCP. It's
+there so that a proxy can stand in front and add TLS:
+
+```ruby
+@tuber = Tuber.new('https://queue.example.com')   # a proxy with TLS, port 443
+@tuber = Tuber.new('http://10.0.1.5:8080')        # tuber's --http-port itself
+```
+
+With `tuber server --http-port 8080`, this is all that
+[Caddy](https://caddyserver.com) needs, as it gets the certificate by itself:
+
+```caddyfile
+queue.example.com {
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+- **The port** is 80 for `http://` and 443 for `https://` unless given.
+- **A path** replaces `/tuber`, where Tuber takes these connections. Behind a
+  proxy's `/client1` it's `https://queue.example.com/client1/tuber`, with the proxy
+  taking `/client1` off.
+- **The certificate** has to be one the system trusts. For a private authority,
+  such as Caddy's `tls internal`, set the environment variable `SSL_CERT_FILE` to
+  its certificate before the process starts.
+- **There's no authentication yet.** The gem can't send a credential, and refuses an
+  address with a user or password in it. Until it can, keep the proxy somewhere
+  only your own hosts can reach.
+- **When it can't connect**, `Tuber::NotConnected` says what answered and what that
+  likely means. A `502` from a proxy whose tuber is down, or a `503` from a tuber
+  that's starting, is tried again as a refused connection is (below). A `401`, a
+  `403`, a bad certificate, or tuber's queue port given as `http://` isn't, as
+  trying again won't change it.
+- **`read_timeout` and `write_timeout`** work over `https://` from Ruby 3.4, or on
+  3.2 and 3.3 with version 3.3 or newer of the `openssl` gem.
+
 #### Surviving a server restart
 
 An established connection heals itself: when a command notices the socket has
