@@ -410,7 +410,7 @@ end
 
 describe "batch command limits, against scripted replies" do
   before do
-    @client = Tuber.new(tuber_address)
+    @client = Tuber.new(tuber_address, session: false)
     @conn = @client.connection
     @writes = writes = []
     @conn.connection.stubs(:write).with { |data| writes << data.to_s; true }

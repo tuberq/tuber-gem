@@ -162,7 +162,9 @@ died, the connection reconnects, replays its tube state, and re-sends the
 command (except for the non-idempotent verbs — `put`, `delete`, `release`,
 `bury`, `touch`, `kick` — where a blind re-send could duplicate a job or act on
 a reservation that died with the old socket, so the original error is raised
-for the caller to decide).
+for the caller to decide). In a [session](#keeping-jobs-when-the-connection-drops)
+the reservation doesn't die with the socket, so those on a reserved job are
+re-sent too.
 
 That healing gets three connect attempts a second apart. A connection that
 drops before its tube state is back, or within seconds of the command being
@@ -222,6 +224,60 @@ It takes the same budget as the config, overridable per call:
 connection, and a plain `reserve` is in progress until a job arrives, so it
 won't free a worker blocked in one. Keepalive does that: a `reserve` on a server
 that vanished fails after about a minute with the defaults.
+
+#### Keeping jobs when the connection drops
+
+After Tuber 0.30.0, a worker keeps the jobs it has reserved when its connection
+drops: a proxy or a container restarts, the network blips, or Tuber itself is
+upgraded. Before, they went back to the queue at once, so another worker could
+start a job the first was still doing, and the first one's `delete` raised.
+
+There's nothing to set up. Before its first reserve, a connection starts a
+session under a random ID, and it resumes that when it reconnects:
+
+```ruby
+job = @tuber.tubes.reserve
+work(job)     # the proxy restarts meanwhile
+job.delete    # reconnects, and deletes it. No other worker was given it
+```
+
+- **The jobs wait until their TTR runs out**, with their `con:` keys, so give the
+  client a [reconnect budget](#surviving-a-server-restart) that outlasts the outage.
+  `touch` works as ever once it's back.
+- **Over a restart of Tuber** they're kept if it runs with `-b`. Their TTR starts
+  again, or 30 seconds if that's longer. After a crash the last `--sync-interval`
+  can be lost, a `delete` included, so a job can still run twice then.
+- **A worker that exits** gives its jobs back at once, whether it called `close`,
+  failed or was sent `SIGTERM`. **One that's killed outright** (`SIGKILL`, out of
+  memory, `exit!`) can't, and Tuber can't tell that from a dropped connection, so
+  its jobs wait out their TTR, where without a session they'd go back at once.
+- **`release` and `bury` can still raise**, if the connection dropped after Tuber
+  got the command but before its answer came back. For a `delete`, the gem asks
+  whether the job is gone.
+- **A forked child** gets a session of its own when it reconnects.
+
+If your jobs have long TTRs and your workers are often killed, you can turn
+sessions off, for every client or one:
+
+```ruby
+Tuber.configure { |config| config.sessions = false }
+Tuber.new('127.0.0.1', session: false)
+```
+
+Or give a worker's session a name. Started again under it, the worker gives back
+the jobs it was killed with as soon as it reserves, and they count as lost, so
+one that kills its worker every time is still buried in the end:
+
+```ruby
+Tuber.new('127.0.0.1', session: "worker-#{slot}")
+```
+
+Only one client may use a name at a time, so it's not for workers that overlap
+in a deploy: a second one takes the first's jobs, and the first goes on under a
+random ID. Anyone who knows a session's ID can take its jobs, too.
+
+Beanstalkd and older Tubers have no sessions, and jobs go back to the queue there
+as they did before.
 
 ### Tubes
 

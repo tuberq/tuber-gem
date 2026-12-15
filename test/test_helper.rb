@@ -199,6 +199,23 @@ class MiniTest::Unit::TestCase
     skip "requires a Tuber server with put-batch" unless $tuber_put_batch
   end
 
+  # Skips the current test unless the server has sessions (tuberq/tuber#53),
+  # which it says by counting them in stats. Until
+  # ghcr.io/tuberq/tuber:latest has them, these run only locally, against a
+  # server built from tuber's main.
+  def require_sessions!
+    require_tuber!
+    if $tuber_sessions.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        $tuber_sessions = client.connection.transmit('stats')[:body].key?('current-sessions')
+      ensure
+        client.close
+      end
+    end
+    skip "requires a Tuber server with sessions" unless $tuber_sessions
+  end
+
   # Skips the current test unless the server puts each job's stats on its
   # RESERVED line once asked with `reserve-meta on` (tuberq/tuber#11). An
   # older tuber answers UNKNOWN_COMMAND.

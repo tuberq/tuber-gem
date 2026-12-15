@@ -37,6 +37,13 @@ class Tuber
     attr_accessor :keepalive_interval  # seconds between probes
     attr_accessor :keepalive_count     # unanswered probes before giving up
 
+    # Whether a client keeps the jobs it has reserved when its connection drops
+    # or tuber restarts (its sessions, after Tuber 0.30.0): on by default. They
+    # wait for it to reconnect until their ttr runs out, so those of a worker
+    # that's killed outright wait that long too, where without a session they
+    # go back at once. A worker that exits gives them back either way.
+    attr_accessor :sessions
+
     # How hard a client tries to connect — "how long should this ride out a
     # server restart", in one knob.
     #
@@ -69,6 +76,7 @@ class Tuber
       @keepalive_idle      = 30
       @keepalive_interval  = 10
       @keepalive_count     = 3
+      @sessions            = true
       @connect_retries     = 0
       # Matches Tuber::Connection::DEFAULT_RETRY_INTERVAL, which is not loaded yet.
       @connect_retry_interval = 1

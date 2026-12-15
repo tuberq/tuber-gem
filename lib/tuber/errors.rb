@@ -29,6 +29,13 @@ class Tuber
     end
   end
 
+  # Another client has taken over this connection's session, which had the same
+  # ID. The connection starts a new one and sends the command again, as it
+  # wasn't run, so no caller sees this (see Tuber::Session).
+  #
+  # @api private
+  class SessionTaken < IOError; end
+
   # Raises when the tube name specified is invalid.
   class InvalidTubeName < RuntimeError; end
   # Raises when a job has not been reserved properly.
