@@ -4,6 +4,10 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+* `job.touch_every(30) { work }` touches a job every 30 seconds while the block runs, so its ttr needn't be as long as the work can take. A job whose worker is killed then goes back to its queue in minutes, where one with a ttr of hours stayed reserved that long after Tuber 0.30.0 (see 0.19.0), with its `con:` and `idp:` keys. `jobs.process!(touch_every: 30)` does it for every job the loop runs. The ttr no longer ends a job that hangs, so give it a timeout of its own. [More](README.md#jobs-that-outlast-their-ttr).
+
 ## 0.19.0 (December 15 2026)
 
 For Tuber 0.30.0 and the one after: connecting over HTTP, so that a proxy such

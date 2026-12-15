@@ -196,6 +196,33 @@ describe Tuber::Jobs do
     end
   end # process! on a hyphenated tube
 
+  describe "for process! with touch_every" do
+    it "should keep a job whose handler outlasts its ttr" do
+      cleanup_tubes!(['tube_touched'])
+      @jobs.register('tube_touched') do |job|
+        sleep 3 if job.body == 'slow'
+        raise Tuber::AbortProcessingError if job.body == 'stop'
+      end
+      tube = @beanstalk.tubes.find('tube_touched')
+      slow = tube.put('slow', :ttr => 2, :pri => 1)[:id]
+      tube.put('stop', :pri => 2)
+      sent = record_commands
+
+      Timeout.timeout(10) { @jobs.process!(:touch_every => 0.5) }
+
+      assert_includes sent, "touch #{slow}"
+      assert_includes sent, "delete #{slow}"
+      assert_nil @jobs.find(slow)
+    end
+
+    it "should refuse an interval that isn't a number over 0 before reserving a job" do
+      @jobs.register('tube_touched') { |_| flunk }
+      @beanstalk.tubes.find('tube_touched').put('foo')
+      assert_raises(ArgumentError) { @jobs.process!(:touch_every => 0) }
+      assert_equal 1, @beanstalk.tubes.find('tube_touched').stats.current_jobs_ready
+    end
+  end # process! with touch_every
+
   # What a job the loop buried says it was buried for.
   describe "for process! and the reason for a bury" do
     before do

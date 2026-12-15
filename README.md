@@ -420,6 +420,7 @@ puts job.reserve_stats.releases  # => 2, as of the reserve (Tuber 0.20.0+)
 puts job.reserve_stats.time_ready  # => 4, the seconds it was ready before that (Tuber 0.25.0+)
 
 job.touch    # extend ttr
+job.touch_every(30) { work(job) }  # and keep extending it meanwhile (see below)
 job.delete   # success
 job.release delay: 5  # retry later
 job.bury     # set aside for inspection
@@ -513,6 +514,31 @@ it raises, as `kick` does, since jobs may have been kicked already.
 each one's `time_left`. Beanstalkd and older Tubers raise
 `Tuber::UnknownCommandError` for all three.
 
+#### Jobs that outlast their TTR
+
+A TTR long enough for the longest job is also how long a job can be stuck when
+its worker is killed, holding its `con:` and `idp:` keys. `touch_every` keeps a
+job for as long as the work takes, so its TTR can be short:
+
+```ruby
+@tube.put feed_url, ttr: 300
+
+job = @tuber.tubes.reserve
+job.touch_every(30) { import(job.body) }  # takes an hour; returns what the block does
+job.delete
+```
+
+The touches come from a thread, on the client's own connection, and end with the
+block. Killed partway, the worker sends no more, and the job goes back to its
+queue within 5 minutes.
+
+- **Give the job a TTR of several times the interval.** A touch is late when the
+  block is busy with a command on the same client, such as a reserve, or in C code
+  that stops Ruby's other threads, as parsing a large document can.
+- **Give work that can hang a timeout of its own**, since the TTR no longer ends it.
+- **A touch that fails doesn't stop the block**, and the next is sent as usual. If
+  the job was lost all the same, `delete` raises `Tuber::NotFoundError`.
+
 #### Automatic processing
 
 Register handlers for tubes and let `process!` loop over incoming jobs:
@@ -530,6 +556,8 @@ end
 ```
 
 The loop reserves a job, calls the matching handler, then: deletes on success, releases on `retry_on` errors, and buries on other exceptions. A handler that releases, buries or deletes its own job keeps that choice: the loop leaves the job alone. Raise `AbortProcessingError` to stop the loop.
+
+`process!(touch_every: 30)` touches each job every 30 seconds while its handler runs, so its TTR can be shorter than that takes. [More](#jobs-that-outlast-their-ttr).
 
 A job the loop buries has the error's class as its reason, so `stats.bury_reason` is `"KeyError"`, say (after Tuber 0.30.0). For a job that ran out of retries it's the last error's.
 

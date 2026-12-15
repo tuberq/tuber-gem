@@ -164,6 +164,77 @@ class Tuber
       with_reserved("touch #{id}")
     end
 
+    # Runs the block, touching the job every +seconds+ until it returns, so
+    # the job can have a ttr much shorter than the work takes. If the worker
+    # is killed the touches stop with it, and the job goes back to its queue
+    # once that ttr runs out.
+    #
+    # The touches are sent from a thread, over the client's own connection.
+    # None is sent once this returns, so the job can then be deleted, released
+    # or buried as usual. The block may do that itself, which ends them too.
+    #
+    # A touch can be late, so give the job a ttr of several times +seconds+.
+    # It waits for a command the block has in progress on the same client, such
+    # as a reserve, and for C code that doesn't let other threads run, as a
+    # parse of a large document may not.
+    #
+    # A touch that fails doesn't stop the block. After a lost connection the
+    # next one is sent as usual. If the job is no longer this client's, the
+    # touches end, and the delete afterwards raises Tuber::NotFoundError as it
+    # would have without them.
+    #
+    # The ttr no longer ends a job that hangs, so give work that can hang a
+    # timeout of its own.
+    #
+    # @param [Numeric] seconds Time between touches
+    # @return What the block returns
+    # @raise [ArgumentError] +seconds+ isn't a number over 0
+    # @raise [Tuber::JobNotReserved] The job isn't reserved
+    # @example
+    #   job = @tuber.tubes.reserve
+    #   job.touch_every(30) { import(job.body) }
+    #   job.delete
+    #
+    # @api public
+    def touch_every(seconds)
+      self.class.check_touch_every(seconds)
+      raise JobNotReserved unless reserved?
+
+      lock = Mutex.new
+      finished = ConditionVariable.new
+      done = false
+      toucher = Thread.new do
+        # Held but for the waits, so that the block's end waits for a touch
+        # that's on its way. Killed partway, it would leave its reply on the
+        # socket, to be read as the next command's.
+        lock.synchronize do
+          until done
+            finished.wait(lock, seconds)
+            break if done || !keep_touching?
+          end
+        end
+      end
+
+      begin
+        yield
+      ensure
+        lock.synchronize do
+          done = true
+          finished.signal
+        end
+        toucher.join
+      end
+    end
+
+    # @param [Object] seconds What #touch_every or Tuber::Jobs#process! was given
+    # @raise [ArgumentError] It isn't a number over 0
+    # @api private
+    def self.check_touch_every(seconds)
+      return if seconds.is_a?(Numeric) && seconds.real? && seconds.finite? && seconds > 0
+
+      raise ArgumentError, "invalid touch_every: #{seconds.inspect}: a number of seconds over 0"
+    end
+
     # Sends command to delete a job.
     #
     # @return [Hash{Symbol => String,Number}] Beanstalkd response for the command.
@@ -302,6 +373,22 @@ class Tuber
     alias :inspect :to_s
 
     protected
+
+    # Touches the job for #touch_every.
+    #
+    # @return [Boolean] Whether to go on: false once the job isn't this
+    #   client's to touch, as the block settled it or its ttr ran out. Any other
+    #   failure, such as a lost connection, may have passed by the next touch.
+    def keep_touching?
+      return false if settled? || !reserved?
+
+      touch
+      true
+    rescue NotFoundError, JobNotReserved
+      false
+    rescue StandardError
+      true
+    end
 
     # Transmit command to beanstalkd instance and fetch response.
     #

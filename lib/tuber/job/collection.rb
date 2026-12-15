@@ -155,11 +155,16 @@ class Tuber
     # @param [Hash{String => Integer}] options Settings for processing
     # @option options [Integer] release_delay Delay in seconds before to make job ready again
     # @option options [Integer] reserve_timeout Number of seconds to wait for a job before checking a different server
+    # @option options [Numeric] touch_every Seconds between touches of a job while its handler runs, so that
+    #   its ttr can be shorter than the handler takes (see Tuber::Job#touch_every). Not touched without it.
+    # @raise [ArgumentError] +touch_every+ isn't a number over 0. No job was reserved.
     #
     # @api public
     def process!(options={})
       release_delay = options.delete(:release_delay) || RELEASE_DELAY
       reserve_timeout = options.delete(:reserve_timeout) || RESERVE_TIMEOUT
+      touch_every = options.delete(:touch_every)
+      Job.check_touch_every(touch_every) if touch_every
       client.tubes.watch!(*processors.keys)
       failure = nil # the first error since @current_job was reserved
       while !stop? do
@@ -168,7 +173,11 @@ class Tuber
           failure = nil
           processor = processors[@current_job.tube]
           begin
-            processor[:block].call(@current_job)
+            if touch_every
+              @current_job.touch_every(touch_every) { processor[:block].call(@current_job) }
+            else
+              processor[:block].call(@current_job)
+            end
             # Deleting a job the handler released, buried or deleted would
             # undo what it did.
             @current_job.delete unless @current_job.settled?
