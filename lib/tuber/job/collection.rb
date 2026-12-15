@@ -84,6 +84,82 @@ class Tuber
       transmit("touch-all")[:id].to_i
     end
 
+    # Runs the block, and meanwhile touches every job this client holds, so
+    # that work can take longer than its job's ttr. The ttr can then be a few
+    # minutes whatever the work is, and says only how long a worker may be
+    # quiet: the jobs of one that's killed go back to their queues, and their
+    # +con:+ keys are free, that soon.
+    #
+    # The touches come from a thread, every +every+ seconds, on this client's
+    # own connection, and are one command however many jobs it holds. They end
+    # with the block, whether it returns or raises. A job that's deleted,
+    # released or buried meanwhile isn't touched, and one that's reserved is.
+    #
+    # A touch shows that the process is alive, not that the work is getting
+    # anywhere, so a job that hangs would be kept for ever. After +max+ seconds
+    # the touches stop, with a warning, and the ttr of each job runs out as it
+    # would have. The block is left running, so one that's only slow can have
+    # its job run twice.
+    #
+    # Give the jobs a ttr of at least three times +every+. A touch gives a job
+    # its own ttr again, however long. One can be late: it waits for a command
+    # the block has in progress on this client, such as a reserve, and for C
+    # code that doesn't let other threads run.
+    #
+    # A touch that fails doesn't stop the block, or the next touch, which
+    # reconnects if it has to. A job that's lost all the same has a warning
+    # too, as another worker may be running it. Both go to
+    # Tuber::Configuration#logger.
+    #
+    # @param [Numeric] every Seconds between touches
+    # @param [Numeric] max Seconds to go on touching for: longer than the work
+    #   should ever take
+    # @return What the block returns
+    # @raise [ArgumentError] +every+ or +max+ isn't a number over 0, or +max+
+    #   isn't over +every+. The block isn't run.
+    # @example
+    #   job = @tuber.tubes.reserve
+    #   @tuber.jobs.keep_alive(every: 30, max: 4 * 3600) { import(job.body) }
+    #   job.delete
+    #
+    # @api public
+    def keep_alive(every:, max:)
+      [[:every, every], [:max, max]].each do |name, seconds|
+        next if seconds.is_a?(Numeric) && seconds.real? && seconds.finite? && seconds > 0
+
+        raise ArgumentError, "invalid #{name}: #{seconds.inspect}: a number of seconds over 0"
+      end
+      raise ArgumentError, "max (#{max}) has to be over every (#{every})" unless max > every
+
+      stop_at = monotonic_now + max.to_f
+      lock = Mutex.new
+      finished = ConditionVariable.new
+      done = false
+      toucher = Thread.new do
+        until done
+          left = stop_at - monotonic_now
+          break stopped_keeping(max) if left <= 0
+
+          lock.synchronize { finished.wait(lock, [every.to_f, left].min) unless done }
+          keep_held_jobs unless done
+        end
+      end
+
+      yield
+    ensure
+      if toucher
+        lock.synchronize do
+          done = true
+          finished.signal
+        end
+        # Not killed: partway through a touch, that would leave the reply on
+        # the socket, to be read as the next command's. Its touches are sent
+        # without the lock, so that a Timeout around the block that ends the
+        # wait for one comes after +done+, and the thread still ends.
+        toucher.join
+      end
+    end
+
     # Lists the jobs this connection has reserved, whatever their tubes: a job
     # that isn't there is no longer its own, most often as its ttr ran out.
     # (Tuber after 0.30.0.)
@@ -215,5 +291,33 @@ class Tuber
         end
       end
     end # process!
+
+    private
+
+    # One touch of #keep_alive's. A lost connection may be back by the next.
+    def keep_held_jobs
+      lost = client.connection.touch_held
+      return if lost.empty?
+
+      log_warning("keep_alive lost #{lost.size == 1 ? 'job' : 'jobs'} #{lost.join(', ')}, so another worker may " \
+                  'run it too: its ttr ran out between touches, or the connection dropped')
+    rescue StandardError
+      nil
+    end
+
+    def stopped_keeping(max)
+      log_warning("keep_alive stopped after its max of #{max} seconds, with the block still running. " \
+                  "Its jobs go back to their queues when their ttr runs out")
+    end
+
+    def log_warning(message)
+      message = "[tuber] #{message}"
+      logger = Tuber.configuration.logger
+      logger ? logger.warn(message) : warn(message)
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
   end # Jobs
 end # Tuber

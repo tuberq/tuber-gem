@@ -76,6 +76,7 @@ Tuber.configure do |config|
   # config.keepalive_idle      = 30
   # config.keepalive_interval  = 10
   # config.keepalive_count     = 3
+  # config.logger              = nil
   # config.connect_retries        = 0
   # config.connect_retry_interval = 1
 end
@@ -256,8 +257,9 @@ job.delete    # reconnects, and deletes it. No other worker was given it
   whether the job is gone.
 - **A forked child** gets a session of its own when it reconnects.
 
-If your jobs have long TTRs and your workers are often killed, you can turn
-sessions off, for every client or one:
+A job whose TTR is long because its work is can have a short one instead, with
+[`keep_alive`](#jobs-that-outlast-their-ttr), so it doesn't wait long for a
+worker that was killed. Or you can turn sessions off, for every client or one:
 
 ```ruby
 Tuber.configure { |config| config.sessions = false }
@@ -419,7 +421,7 @@ puts job.stats.state  # => 'reserved'
 puts job.reserve_stats.releases  # => 2, as of the reserve (Tuber 0.20.0+)
 puts job.reserve_stats.time_ready  # => 4, the seconds it was ready before that (Tuber 0.25.0+)
 
-job.touch    # extend ttr
+job.touch    # extend ttr (see below for work that outlasts it)
 job.delete   # success
 job.release delay: 5  # retry later
 job.bury     # set aside for inspection
@@ -512,6 +514,42 @@ it raises, as `kick` does, since jobs may have been kicked already.
 `@tuber.jobs.list_reserved` lists the jobs this connection has reserved, with
 each one's `time_left`. Beanstalkd and older Tubers raise
 `Tuber::UnknownCommandError` for all three.
+
+#### Jobs that outlast their TTR
+
+A TTR long enough for the longest job is also how long that job is stuck when its
+worker is killed, with its `con:` and `idp:` keys. `keep_alive` touches the jobs a
+client holds for as long as the block runs, so the TTR can be short:
+
+```ruby
+@tube.put feed_url, ttr: 120
+
+job = @tuber.tubes.reserve
+@tuber.jobs.keep_alive(every: 30, max: 4 * 3600) { import(job.body) }  # returns what the block does
+job.delete
+```
+
+| What happens | Result |
+|---|---|
+| The import takes an hour | The job stays reserved, and is then deleted as usual |
+| The worker is killed | The job goes back to its queue within 2 minutes |
+| The connection drops | The next touch reconnects. In a [session](#keeping-jobs-when-the-connection-drops) the job is still this client's |
+| The import hangs | The touches stop after 4 hours, and the job goes back when its TTR runs out |
+
+It covers a whole `reserve_batch` with one `touch-all`, less the jobs the block has
+settled. On beanstalkd, which has no `touch-all`, it touches each job instead.
+
+- **Lower the TTR too.** A touch gives a job its own TTR again, so one put with 23
+  hours still waits that long for a killed worker. Make it at least three times
+  `every`: a touch is late when the block is busy with another command on the same
+  client, such as a reserve, or in C code that stops Ruby's other threads.
+- **`max` is for work that hangs**, which touches alone would keep reserved for ever.
+  Make it longer than the work should ever take. The block isn't interrupted, so
+  work that's only slow can then run twice, and a worker that's stuck stays stuck
+  until something restarts it.
+- **It warns** when it stops at `max`, and when a job was lost all the same, since
+  another worker may then be running it too. That goes to `config.logger`, or to
+  standard error without one.
 
 #### Automatic processing
 
@@ -808,6 +846,9 @@ already deleted, released, buried or lost to a TTR timeout are simply absent.
 Each job keeps its own TTR — deadlines are extended individually, not levelled
 onto a common value.
 
+That needs a job to be done well within the TTR.
+[`keep_alive`](#jobs-that-outlast-their-ttr) sends it from a thread instead.
+
 The return value is how many jobs the connection *actually* still holds. A count
 lower than expected means jobs hit their TTR and went back to the queue while the
 worker was busy — otherwise invisible, since nothing notifies a worker that it
@@ -1040,6 +1081,7 @@ Tuber.configure do |config|
   config.keepalive_idle      = 30
   config.keepalive_interval  = 10
   config.keepalive_count     = 3
+  config.logger              = nil   # where keep_alive's warnings go; nil for standard error
 end
 ```
 

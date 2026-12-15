@@ -44,6 +44,11 @@ class Tuber
     # go back at once. A worker that exits gives them back either way.
     attr_accessor :sessions
 
+    # What Tuber::Jobs#keep_alive tells of a job it lost, or stopped keeping:
+    # anything with a +warn+, such as a Logger or Rails.logger. nil, the
+    # default, is Ruby's own +warn+, to standard error.
+    attr_accessor :logger
+
     # How hard a client tries to connect — "how long should this ride out a
     # server restart", in one knob.
     #
@@ -77,6 +82,7 @@ class Tuber
       @keepalive_interval  = 10
       @keepalive_count     = 3
       @sessions            = true
+      @logger              = nil
       @connect_retries     = 0
       # Matches Tuber::Connection::DEFAULT_RETRY_INTERVAL, which is not loaded yet.
       @connect_retry_interval = 1
