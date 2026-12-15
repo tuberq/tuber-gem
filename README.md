@@ -367,7 +367,29 @@ job.touch    # extend ttr
 job.delete   # success
 job.release delay: 5  # retry later
 job.bury     # set aside for inspection
+job.bury reason: error  # and say why (see below)
 ```
+
+A bury's `reason:` is one word that says why, for telling a tube's buried jobs
+apart: an exception, for the name of its class, or a name of your own. It's in
+the job's stats until the job is kicked. A message raises `ArgumentError`, as
+Tuber would refuse it: use an error tracker for those. Reasons need a Tuber
+after 0.30.0. Beanstalkd and older Tubers refuse one, so the gem buries the job
+again without it, which costs a round trip more.
+
+```ruby
+begin
+  fetch(job.body)
+rescue Net::ReadTimeout => error
+  job.bury reason: error
+end
+
+@tube.peek(:buried).stats.bury_reason  # => "Net::ReadTimeout"
+@tube.peek(:buried).stats.buried_at    # => "2026-12-15T14:03:11.482019Z"
+```
+
+Tuber gives a reason for the jobs it buries itself: `timeout` or `disconnect`
+for one lost too many times in a row, and `unreadable-body`.
 
 From Tuber 0.20.0, a reserved job comes with its stats, `job.reserve_stats`:
 the connection asks for them with `reserve-meta on` before its first reserve.
@@ -411,7 +433,9 @@ end
 
 The loop reserves a job, calls the matching handler, then: deletes on success, releases on `retry_on` errors, and buries on other exceptions. A handler that releases, buries or deletes its own job keeps that choice: the loop leaves the job alone. Raise `AbortProcessingError` to stop the loop.
 
-From Tuber 0.20.0 a job the loop deletes, releases for a retry or buries costs two round trips: the reserve, and the delete, release or bury. The tube that picks the handler, and the release count and pri a retry needs, come with the job. A job whose retries are used up costs a `stats-job` more, to check that it's still there before it's buried. From beanstalkd or an older Tuber, the tube, the release count and each pri cost a `stats-job` as well.
+A job the loop buries has the error's class as its reason, so `stats.bury_reason` is `"KeyError"`, say (after Tuber 0.30.0). For a job that ran out of retries it's the last error's.
+
+From Tuber 0.20.0 a job the loop deletes, releases for a retry or buries costs two round trips: the reserve, and the delete, release or bury. The tube that picks the handler, and the release count and pri a retry needs, come with the job. A job whose retries are used up costs a `stats-job` more, to check that it's still there before it's buried. From beanstalkd or an older Tuber, the tube, the release count and each pri cost a `stats-job` as well. A bury costs one round trip more from beanstalkd or a Tuber up to 0.30.0, which refuse its reason.
 
 ### Job Dependencies (Tuber only)
 

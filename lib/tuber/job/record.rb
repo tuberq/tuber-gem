@@ -57,23 +57,76 @@ class Tuber
       end
     end
 
+    # What tuber takes as a reason for a bury (parse_reason in its
+    # src/protocol.rs): what a key can hold (see Tuber::Tube::KEY) and colons,
+    # though not one at the end.
+    REASON = %r{\A(?!-)[A-Za-z0-9\-+/;.$_():]*[A-Za-z0-9\-+/;.$_()]\z}
+
+    # Longest reason tuber takes, in bytes.
+    MAX_REASON_BYTES = 200
+
     # Sends command to bury a reserved job.
     #
-    # @param [Hash{Symbol => Integer}] options Settings to bury job
+    # A +:reason+ says why, to see which of a tube's buried jobs failed the
+    # same way: the job's +stats.bury_reason+ has it until the job is kicked.
+    # It's a name, not a message. beanstalkd, and Tuber up to 0.30.0, refuse
+    # one and leave the job reserved, so it's then buried without it, which
+    # costs a round trip more.
+    #
+    # @param [Hash{Symbol => Integer, String, Exception}] options Settings to bury job
     # @option options [Integer] pri Assign new priority to job
+    # @option options [Exception, String, Class] reason Why, as one word, or
+    #   an exception for the name of its class
     # @return [Hash{Symbol => String,Number}] Beanstalkd response for the command.
+    # @raise [ArgumentError] A reason tuber would refuse, such as a message.
+    #   Nothing is sent, so the job is still reserved.
     #
     # @example
     #   @job.bury({:pri => 100})
     #     # => {:status=>"BURIED", :body=>nil}
     #
+    #   rescue Net::ReadTimeout => e
+    #     job.bury(:reason => e)
+    #     job.stats.bury_reason # => "Net::ReadTimeout"
+    #
     # @api public
     def bury(options={})
+      reason = self.class.reason(options[:reason]) if options[:reason]
       pri = options.fetch(:pri) { held_stats(:pri).pri }
-      with_reserved("bury #{id} #{pri}") do
-        @reserved = false
-        @settled = true
+      command = "bury #{id} #{pri}"
+      return settle(command) unless reason
+
+      begin
+        settle("#{command} reason=#{reason}")
+      rescue BadFormatError
+        settle(command)
       end
+    end
+
+    # A bury's reason, checked against REASON and MAX_REASON_BYTES, or made
+    # to fit them if it's an exception's: one can come from anywhere, and a
+    # job that failed has to be buried whatever its class is called. An
+    # exception of a class with no name of its own gets its superclass's.
+    #
+    # @param [Exception, #to_s] value
+    # @return [String]
+    # @raise [ArgumentError] It isn't a reason tuber would take
+    # @api private
+    def self.reason(value)
+      if value.is_a?(Exception)
+        # An unnamed class has nil, and one in an unnamed module "#<Module:0x...>::Name".
+        # Not a module's name: did_you_mean prepends one to KeyError.
+        classes = value.class.ancestors.grep(Class)
+        name = classes.map { |c| c.name.to_s }.find { |n| n.match?(/\A[[:upper:]]/) }
+        return name.gsub(/[^A-Za-z0-9_:]/, '_')[0, MAX_REASON_BYTES].sub(/:+\z/, '')
+      end
+
+      text = value.to_s
+      return text if text.bytesize <= MAX_REASON_BYTES && text.match?(REASON)
+
+      raise ArgumentError, "invalid reason: #{value.inspect[0, 100]}: a name, not a message: up to " \
+                           "#{MAX_REASON_BYTES} bytes of letters, digits and - + / ; . $ _ ( ) :, " \
+                           "not starting with - or ending in :"
     end
 
     # Sends command to release a job back to ready state.
@@ -96,10 +149,7 @@ class Tuber
         current = held_stats(*missing)
         options = missing.to_h { |name| [name, current[name]] }.merge(options)
       end
-      with_reserved("release #{id} #{options[:pri]} #{options[:delay]}") do
-        @reserved = false
-        @settled = true
-      end
+      settle("release #{id} #{options[:pri]} #{options[:delay]}")
     end
 
     # Sends command to touch job which extends the ttr.
@@ -278,6 +328,19 @@ class Tuber
     def with_reserved(cmd, &block)
       raise JobNotReserved unless reserved?
       transmit(cmd, &block)
+    end
+
+    # Transmits a release or bury, after which this object no longer holds
+    # the job.
+    #
+    # @param [String] cmd Beanstalkd command to send.
+    # @return [Hash{Symbol => String,Number}] Beanstalkd response for the command.
+    # @raise [Tuber::JobNotReserved] Command cannot execute since job is not reserved.
+    def settle(cmd)
+      with_reserved(cmd) do
+        @reserved = false
+        @settled = true
+      end
     end
 
     # The job's stats for a release or bury of it: those it was reserved
