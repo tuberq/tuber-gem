@@ -133,6 +133,19 @@ describe "a client shared by threads" do
     end
   end
 
+  # With a Mutex the thread that had it took it again before the other woke.
+  it "should let another thread put while one puts in a loop" do
+    done = false
+    @started << Thread.new { @theirs.put('theirs') until done }
+    sleep 0.05
+
+    5.times { assert Thread.new { @ours.put('ours') }.join(5), "the put waited for the loop" }
+  ensure
+    done = true
+    @started.each(&:join)
+    [@ours, @theirs].each { |tube| tube.flush if tuber_server? }
+  end
+
   it "should let another thread put after a put that raised" do
     too_big = 'x' * (@beanstalk.stats.max_job_size + 1)
     assert_raises(Tuber::JobTooBigError) { @ours.put(too_big) }

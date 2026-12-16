@@ -181,8 +181,8 @@ class Tuber
         ObjectSpace.define_finalizer(self, Session.finalizer(@session))
       end
       @address = address || _host_from_env || Tuber.configuration.tuber_url
-      @mutex = Mutex.new
-      @tube_lock = Mutex.new
+      @mutex = FairLock.new
+      @tube_lock = FairLock.new
       @closed = false
       # The ids of the jobs the client was given and hasn't settled, so far as
       # it knows: a Hash for its keys. A Session's are those the server says it

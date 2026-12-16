@@ -15,6 +15,7 @@ exit, set `config.wait_for_server = false`.
 * `config.on_outage` is called with a `Tuber::Outage` once an outage has lasted `config.outage_after` seconds (30), and again when it's over, for an error tracker.
 * Fix jobs going to the wrong tube when threads share a client. A put sends `use <tube>` and then the job, and another thread's `use` could come between the two, as the lock around them was each `Tuber::Tube`'s own. The job went to the other thread's tube without an error, and so could a whole `put_batch`. `peek` and `kick` could act on the wrong tube too. Two threads changing tubes at once, or a reconnect just then, could also leave the gem wrong about which tube was in use, and every put to that tube then went to another until the next change. It was rare: a few puts in 20,000, in a test made to provoke it. The lock is now the connection's. Threads that reserve still each need a client of their own. [More](README.md#sharing-a-client-between-threads).
 * `connection.transmit("use <tube>")` is noticed, so a put to the tube used before it no longer goes to that one.
+* Threads that share a client get it in turn. One that put jobs in a loop kept the others waiting until it was done, unless it stopped for something else between them, such as a database query.
 
 ## 0.20.0 (December 15 2026)
 
