@@ -108,8 +108,10 @@ class Tuber
     # One entry's definition, next three fires, last fire and counters.
     #
     # Times are Time objects at the entry's own zone offset, nil when there is
-    # none yet; counters are Integers. +buried_streak+ above 0 means fires are
-    # deduplicating against a buried job (through +idp:+) and queueing nothing.
+    # none yet; counters are Integers. +buried_streak+ above 0 means the last
+    # fires each found the entry's job buried (through its +idp:+ key). Tuber
+    # 0.32.0 and later kick the job, so it keeps failing. Before that they
+    # queued nothing.
     #
     # @param [String] owner The entry's owner
     # @param [String] name The entry's name
@@ -191,10 +193,12 @@ class Tuber
       # @param [Integer] pri Priority; defaults as for a put
       # @param [Integer] delay Delay of each fire's job; defaults as for a put
       # @param [Integer] ttr TTR of each fire's job; defaults as for a put
-      # @param [String, Array] idp Idempotency key, or [key, ttl], as for a
-      #   put. A fire is skipped while the previous fire's job is still in
-      #   the tube — buried included, so a buried job stops the entry until
-      #   it is kicked or deleted.
+      # @param [String, Array] idp Idempotency key, [key, ttl] or
+      #   [key, :until_reserved], as for a put. A fire is skipped while the
+      #   previous fire's job is still in the tube, or with +:until_reserved+
+      #   only while it waits for a worker. If that job is buried the fire
+      #   kicks it. Up to Tuber 0.31.0 it doesn't, so a buried job stops the
+      #   entry until it is kicked or deleted.
       # @param [String, Array] con Concurrency key, or [key, limit], as for a put
       # @param [String] rate Rate key, as for a put (Tuber 0.24.0+)
       # @param [String] grp Group key, as for a put

@@ -176,6 +176,50 @@ class MiniTest::Unit::TestCase
     skip "requires a Tuber server that takes a bury's reason" unless bury_reasons?
   end
 
+  # Whether the server kicks a buried job when a put has its idp: key, and
+  # takes before= with a kick-buried. Both came in Tuber 0.32.0, and an older
+  # one answers the second BAD_FORMAT.
+  def put_kicks_buried?
+    if $tuber_put_kicks_buried.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        client.tubes.find('default').kick_buried(0, before: Time.at(0))
+        $tuber_put_kicks_buried = true
+      rescue Tuber::BadFormatError, Tuber::UnknownCommandError
+        $tuber_put_kicks_buried = false
+      ensure
+        client.close
+      end
+    end
+    $tuber_put_kicks_buried
+  end
+
+  # Skips the current test unless the server is Tuber 0.32.0 or later.
+  def require_put_kicks_buried!
+    require_tuber!
+    skip "requires Tuber 0.32.0" unless put_kicks_buried?
+  end
+
+  # Skips the current test unless the server takes idp:<key>:until-reserved
+  # (tuberq/tuber#63). It came in Tuber 0.33.0, with a duplicate joining its
+  # group (tuberq/tuber#68), and an older one answers it BAD_FORMAT.
+  def require_until_reserved!
+    require_tuber!
+    if $tuber_until_reserved.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        tube = client.tubes.find("gemtest.until-reserved.#{rand(1 << 30)}")
+        client.jobs.find(tube.put("probe", idp: ["probe", :until_reserved])[:id]).delete
+        $tuber_until_reserved = true
+      rescue Tuber::BadFormatError
+        $tuber_until_reserved = false
+      ensure
+        client.close
+      end
+    end
+    skip "requires Tuber 0.33.0" unless $tuber_until_reserved
+  end
+
   # What a bury with a reason sends: without it as well, to a server that
   # refuses one.
   def bury_commands(id, pri, reason)

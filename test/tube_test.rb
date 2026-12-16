@@ -67,6 +67,8 @@ describe Tuber::Tube do
       [
         { idp: "two words" }, { idp: "" }, { idp: "-dash-first" }, { idp: "a" * 201 }, { idp: "a:b" },
         { idp: "café" }, { idp: ["k", -1] }, { idp: ["k", 1, 2] }, { con: ["db", 0] }, { con: "" },
+        { idp: ["k", :until_deleted] }, { idp: ["k", nil] }, { idp: ["two words", :until_reserved] },
+        { idp: ["k", "until-reserved\r\ndelete 1"] }, { con: ["db", :until_reserved] }, { con: ["db", 1, 2] },
         { rate: "two words" }, { rate: "" }, { rate: "a:500" }, { rate: "x\r\ndelete 1" },
         { grp: "tab\tbed" }, { aft: "new\nline" }, { grp: "self", aft: "self" },
         { pri: -1 }, { delay: 1.5 }, { ttr: 2**32 }, { ttr: "" },
@@ -190,6 +192,19 @@ describe Tuber::Tube do
     it "should append idp tag with ttl as array" do
       @connection.expects(:put).with('baz', "65536 0 120 4 idp:report:300", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data", idp: ["report", 300]
+    end
+
+    it "should append until-reserved to an idp tag, from a Symbol or a String" do
+      [:until_reserved, "until_reserved", "until-reserved"].each do |held|
+        @connection.expects(:put).with('baz', "65536 0 120 4 idp:report:until-reserved", "data").returns({status: "INSERTED", id: "1"})
+        @tube.put "data", idp: ["report", held]
+      end
+    end
+
+    it "should say what an idp pair takes when it's given something else" do
+      @connection.expects(:put).never
+      error = assert_raises(ArgumentError) { @tube.put "data", idp: ["report", :until_deleted] }
+      assert_match(/invalid idp: :until_deleted: a whole number.* or :until_reserved\z/, error.message)
     end
 
     it "should append con tag as string" do
@@ -327,6 +342,107 @@ describe Tuber::Tube do
       assert_equal 1, @tube.stats.time_reserved_recent.values.inject(:+)
     end
   end # stats of how long jobs wait and run
+
+  describe "for a put with the idp: key of a buried job" do
+    before { @tube = @beanstalk.tubes["gemtest.idp-buried.#{rand(1 << 30)}"] }
+    after { @tube.flush if @server_kicks }
+
+    it "says the job was kicked" do
+      require_put_kicks_buried!
+      @server_kicks = true
+      id = @tube.put("poll", idp: "poll")[:id]
+      @tube.reserve(2).bury
+
+      assert_equal({ status: "INSERTED", id: id, state: "KICKED" },
+                   @tube.put("poll again", idp: "poll").slice(:status, :id, :state))
+      assert_equal "poll", @tube.reserve(2).body # its own body, not the new put's
+    end
+  end
+
+  describe "for idp: with :until_reserved" do
+    before do
+      require_until_reserved!
+      @tube = @beanstalk.tubes["gemtest.until-reserved.#{rand(1 << 30)}"]
+      @until_reserved = { idp: ["product-7", :until_reserved] }
+    end
+
+    after { @tube.flush if @until_reserved }
+
+    it "queues one more job while one runs, and no more than that" do
+      first = @tube.put("7", @until_reserved)
+      assert_equal "READY", @tube.put("7", @until_reserved)[:state]
+
+      running = @tube.reserve(2)
+      assert_equal first[:id], running.id
+
+      second = @tube.put("7", @until_reserved)
+      refute_equal first[:id], second[:id]
+      assert_nil second[:state]
+      3.times { assert_equal [second[:id], "READY"], @tube.put("7", @until_reserved).values_at(:id, :state) }
+      assert_equal [1, 1], [@tube.stats.current_jobs_reserved, @tube.stats.current_jobs_ready]
+    end
+
+    it "does the same through put_batch" do
+      pair = ["7", @until_reserved]
+      first, again = @tube.put_batch([pair, pair])
+      assert_equal [first[:id], "READY"], again.values_at(:id, :state)
+
+      @tube.reserve(2)
+      second, again = @tube.put_batch([pair, pair])
+      refute_equal first[:id], second[:id]
+      assert_equal [nil, second[:id], "READY"], [second[:state], *again.values_at(:id, :state)]
+    end
+
+    it "gives a released job its key back" do
+      first = @tube.put("7", @until_reserved)
+      job = @tube.reserve(2)
+      job.release
+      assert_equal [first[:id], "READY"], @tube.put("7", @until_reserved).values_at(:id, :state)
+    end
+
+    it "says in the job's stats what ends its hold on the key" do
+      @tube.put("7", @until_reserved)
+      @tube.put("8", idp: ["product-8", 60])
+      @tube.put("9")
+
+      assert_equal "reserved", @tube.stats_idp("product-7").idempotency_until
+      assert_equal "deleted", @tube.stats_idp("product-8").idempotency_until
+      jobs = Array.new(3) { @tube.reserve(2) }
+      assert_equal ["reserved", "deleted", nil], jobs.map { |job| job.stats.idempotency_until }
+      assert_equal ["reserved", "deleted", nil], jobs.map { |job| job.reserve_stats.idempotency_until }
+      assert_nil @tube.stats_idp("product-7") # it's reserved, so a put would queue another
+      assert_equal "reserved", @tube.stats_idp("product-8").state
+    end
+  end # until_reserved
+
+  describe "for an idp: duplicate with another grp:" do
+    before do
+      require_until_reserved! # they came together
+      @tube = @beanstalk.tubes["gemtest.several-groups.#{rand(1 << 30)}"]
+      @lists = Array.new(2) { |i| "list-#{i}-#{rand(1 << 30)}" }
+    end
+
+    after { @tube.flush if @lists }
+
+    it "adds the group to the job, and its stats have them all" do
+      id = @tube.put("book", idp: "book-9", grp: @lists[0])[:id]
+      assert_equal [id, "READY"], @tube.put("book", idp: "book-9", grp: @lists[1]).values_at(:id, :state)
+
+      stats = @beanstalk.jobs.find(id).stats
+      assert_equal @lists, stats.groups
+      assert_equal [@lists[0], 2], [stats.group, stats.group_count]
+
+      alone = @beanstalk.jobs.find(@tube.put("no group")[:id]).stats
+      assert_equal [[], nil, 0], [alone.groups, alone.group, alone.group_count]
+    end
+
+    it "raises when the groups would wait on each other, changing nothing" do
+      @tube.put("other", grp: @lists[1]) # so that the next is held
+      id = @tube.put("book", idp: "book-9", grp: @lists[0], aft: @lists[1])[:id]
+      assert_raises(Tuber::BadFormatError) { @tube.put("book", idp: "book-9", grp: @lists[1]) }
+      assert_equal [@lists[0]], @beanstalk.jobs.find(id).stats.groups
+    end
+  end # several groups
 
   describe "for #stats_idp" do
     before do
@@ -494,6 +610,27 @@ describe Tuber::Tube do
       assert_equal 1, @bad.stats.current_jobs_delayed
     end
 
+    it "kicks only those buried before a time, so a few at a time runs out" do
+      require_put_kicks_buried!
+      ids = bury_for(*Array.new(5, 'x'))
+      buried = @bad.list_buried
+      assert_equal 2, @bad.kick_buried(10, before: buried[2].buried_at) # not one buried at that time
+      assert_equal ids.drop(2), @bad.list_buried.map(&:id)
+      2.times { @bad.reserve(2).bury(reason: 'again') }
+
+      started = @bad.list_buried.last.buried_at + 1
+      sleep 1.1
+      kicks = []
+      while kicks.size < 10 && (kicks << @bad.kick_buried(2, before: started)).last > 0
+        kicks.last.times { @bad.reserve(2).bury(reason: 'again') } # each fails again
+      end
+      assert_equal [2, 2, 1, 0], kicks
+      assert_equal 5, @bad.list_buried.size
+
+      assert_equal 0, @bad.kick_buried(5, before: started + 60, reason: 'x')
+      assert_equal 5, @bad.kick_buried(5, before: (started + 60).iso8601, reason: 'again')
+    end
+
     it "raises for an option tuber would refuse, sending nothing" do
       @bad.client.connection.expects(:transmit).never
       assert_raises(ArgumentError) { @bad.list_buried(reason: "a message") }
@@ -503,6 +640,7 @@ describe Tuber::Tube do
       end
       assert_raises(ArgumentError) { @bad.kick_buried(-1) }
       assert_raises(ArgumentError) { @bad.kick_buried(1, reason: "a message") }
+      assert_raises(ArgumentError) { @bad.kick_buried(1, before: "yesterday") }
       @bad.client.connection.unstub(:transmit)
     end
   end # list_buried and kick_buried
@@ -527,6 +665,16 @@ describe Tuber::Tube do
       connection.expects(:transmit).with { |command, *| command == "kick-buried #{@tube.name} 5 reason=KeyError" }
                 .returns(status: "KICKED", id: "3")
       assert_equal 3, @tube.kick_buried(5, reason: KeyError.new("x"))
+      connection.unstub(:transmit)
+    end
+
+    it "gives the time to kick up to, to the nanosecond" do
+      connection = @beanstalk.connection
+      connection.expects(:transmit).with { |command, *|
+        command == "kick-buried #{@tube.name} 5 before=2026-12-15T14:03:11.482019553Z reason=KeyError"
+      }.returns(status: "KICKED", id: "0")
+      before = Time.utc(2026, 12, 15, 14, 3, 11 + Rational(482_019_553, 1_000_000_000))
+      assert_equal 0, @tube.kick_buried(5, before: before.getlocal("+11:00"), reason: KeyError)
       connection.unstub(:transmit)
     end
   end

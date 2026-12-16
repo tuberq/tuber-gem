@@ -91,6 +91,12 @@ describe Tuber::ReplyBody do
       end
     end
 
+    it "reads groups as a list of names, whatever they look like" do
+      { '"batch-1,2026-12-09,12345"' => %w[batch-1 2026-12-09 12345], '"12345"' => %w[12345], '""' => [] }.each do |sent, read|
+        assert_equal read, parse("stats-job 1", "---\ngroups: #{sent}\n")["groups"]
+      end
+    end
+
     # tuber up to 0.17 sends the keys bare.
     before do
       @stats = parse("stats-job 42", <<~BODY)

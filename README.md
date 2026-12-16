@@ -595,6 +595,15 @@ until page.empty?
 end
 ```
 
+To retry a lot of jobs a few at a time, give every call the time you started as
+`before:` (Tuber 0.32.0+). A job that fails again is buried again behind the
+rest, so without it you'd come round to the same jobs and never run out:
+
+```ruby
+started = Time.now
+sleep 10 until @tube.kick_buried(100, before: started).zero?
+```
+
 `kick_buried` without a reason kicks the longest buried, and unlike `kick` it
 never kicks delayed jobs. If the connection drops before its answer comes back
 it raises, as `kick` does, since jobs may have been kicked already.
@@ -687,6 +696,18 @@ Here `transform` waits for the extract group to finish, then becomes part of the
 
 Buried jobs block group completion — kick them to let the group finish. Group names are global and can span multiple tubes.
 
+Two groups can need the same work. Put it twice with one [`idp:` key](#unique-jobs--idempotency-tuber-only) and each group's `grp:`, and the one job is in both, so both wait for it (Tuber 0.33.0+):
+
+```ruby
+@tube.put "price-book-9", idp: "book-9", grp: "list-a"
+@tube.put "price-book-9", idp: "book-9", grp: "list-b"
+@tube.put "total-list-b", aft: "list-b"
+
+@tuber.jobs.find(1).stats.groups  # => ["list-a", "list-b"]
+```
+
+A put that would make groups wait on each other raises `Tuber::BadFormatError` and changes nothing. Up to Tuber 0.32.0 the second put's group was dropped without an error, so `total-list-b` could run too early. There, `groups` is nil and `group` has the job's one group.
+
 To find why an after-job isn't running, list the unfinished groups (Tuber 0.23.0+) and look for one with jobs waiting on it:
 
 ```ruby
@@ -712,11 +733,28 @@ Prevent duplicate jobs with the `idp:` (idempotency key) option. If a job with t
 
 The key is scoped to the tube and cleared when the job is deleted, so the same key can be reused afterwards.
 
+If the job is buried, the put kicks it and the state is `"KICKED"`, so asking for the work again tries it again (Tuber 0.32.0+). It runs with its own body, not the new put's. Up to Tuber 0.31.0 the state is `"BURIED"` and nothing runs until the job is kicked or deleted.
+
 Add a cooldown TTL to keep deduplicating for N seconds after deletion — useful for preventing rapid resubmission:
 
 ```ruby
 @tube.put "send-report", idp: ["daily-report", 300]
 ```
+
+Or hold the key only until a worker reserves the job, with `:until_reserved` (Tuber 0.33.0+). A put while the job runs then queues another, which is what you want when the running job may have read its data before the change:
+
+```ruby
+@tube.put "index-product-7", idp: ["product-7", :until_reserved]
+# => {status: "INSERTED", id: "1"}
+
+# A worker reserves job 1, then product 7 changes twice:
+@tube.put "index-product-7", idp: ["product-7", :until_reserved]
+# => {status: "INSERTED", id: "2"}
+@tube.put "index-product-7", idp: ["product-7", :until_reserved]
+# => {status: "INSERTED", id: "2", state: "READY"}  (job 2 hasn't started, so it will see this change too)
+```
+
+The two can run at once, and job 1 could finish last and save the older answer. If that matters, add a `con:` key to run them one at a time: `idp: ["product-7", :until_reserved], con: "product-7"`. A job that's released or buried, or whose worker is lost, takes its key back. An older Tuber raises `Tuber::BadFormatError` and queues nothing, so update it first.
 
 To see what a key names without putting a job, ask for its stats (Tuber 0.23.0+):
 
@@ -725,6 +763,8 @@ To see what a key names without putting a job, ask for its stats (Tuber 0.23.0+)
 @tube.stats_idp("daily-report").cooldown_left  # => 280, once the job is deleted and its state is "deleted"
 @tube.stats_idp("never-put")                   # => nil: a put with this key would queue a new job
 ```
+
+While a job put with `:until_reserved` is reserved, that's nil too. `idempotency_until`, there and in the job's stats, is `"reserved"` for such a job and `"deleted"` for any other with a key (Tuber 0.33.0+).
 
 ### Concurrency Keys (Tuber only)
 
@@ -990,7 +1030,7 @@ result.to_h  # => {added: 3, changed: 0, removed: 0, unchanged: 0}
 | `every:` | Seconds, or `"10m"`, `"1h"`, `"1d"`, aligned to the Unix epoch; `offset:` shifts it |
 | `spec:` | The spec as tuber reads it, instead of `cron:` or `every:` |
 | `pri:`, `delay:`, `ttr:` | As for `put`, with the same defaults |
-| `idp:`, `con:`, `rate:`, `grp:`, `aft:` | As for `put`: `idp: "key"` or `["key", ttl]`, `con: "key"` or `["key", limit]` |
+| `idp:`, `con:`, `rate:`, `grp:`, `aft:` | As for `put`: `idp: "key"`, `["key", ttl]` or `["key", :until_reserved]`, `con: "key"` or `["key", limit]` |
 | `catchup:` | For ticks missed while tuber was down: `:once` (default) fires once for the gap, an Integer fires it only if at most that many seconds late, `:never` skips it |
 
 A `con:` value is a key, not a number: every job with `con: "maintenance"`
@@ -1027,9 +1067,13 @@ stats.buried_streak             # => 0
 
 **`idp:` and buried jobs.** With `idp:`, a fire is skipped while the previous
 fire's job is still in the tube, which is what you want when a run outlasts its
-interval. But a *buried* job keeps its key too, so every later fire dedups
-against it and queues nothing until it is kicked or deleted. `buried_streak`
-counts those fires: alert when it is above 0.
+interval. With `[key, :until_reserved]` (Tuber 0.33.0+) it's skipped only
+while that job waits for a worker. A *buried* job keeps its key too. From Tuber
+0.32.0 the next fire kicks it, so it's tried again once for each fire that finds
+it buried. Up to 0.31.0 every later fire queues nothing until it is kicked or
+deleted.
+`buried_streak` counts the fires in a row that found it buried: alert when it is
+above 0.
 
 Tuber's [scheduling guide](https://github.com/tuberq/tuber/blob/main/docs/scheduling.md)
 covers spec syntax, daylight saving, catch-up and monitoring.

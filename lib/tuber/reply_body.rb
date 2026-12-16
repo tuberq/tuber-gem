@@ -39,6 +39,10 @@ class Tuber
     # Fields that are times, whichever reply they're in.
     TIME_FIELDS = %w[buried-at].freeze
 
+    # Fields that are lists of keys, with commas between them, which no key
+    # can have in it.
+    LIST_FIELDS = %w[groups].freeze
+
     INTEGER = /\A-?\d+\z/
     FLOAT = /\A-?\d+\.\d+\z/
     NUMBER = /-?\d+(?:\.\d+)?/
@@ -130,6 +134,7 @@ class Tuber
     def self.field(key, raw, text_fields)
       if text_fields.include?(key) then text(raw)
       elsif TIME_FIELDS.include?(key) then time(raw)
+      elsif LIST_FIELDS.include?(key) then text(raw).to_s.split(',')
       else value(raw)
       end
     end
