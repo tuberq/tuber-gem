@@ -7,7 +7,7 @@ require File.expand_path('../test_helper', __FILE__)
 # Limits for the tests that script the server's replies.
 PUT_BATCH_LIMITS = {
   max_put_batch: 1000, max_put_batch_bytes: 16 << 20, max_reserve_batch: 1000,
-  max_delete_batch: 1000, max_job_size: 1 << 20,
+  max_delete_batch: 1000, max_job_size: 1 << 20, put_tube: false,
 }.freeze
 
 # What every server does: put-batch where the server has it, one put per job
@@ -93,7 +93,7 @@ describe "Tuber::Tube#put_batch" do
   end
 
   it "sends one put per job when the server has no put-batch" do
-    override_batch_limits(@beanstalk, max_put_batch: nil, max_put_batch_bytes: nil)
+    override_batch_limits(@beanstalk, max_put_batch: nil, max_put_batch_bytes: nil, put_tube: false)
     sent = record_commands
 
     results = @tube.put_batch([["one", { pri: 7 }], ["two"]])
@@ -272,6 +272,15 @@ describe "Tuber::Tube#put_batch sending put-batch" do
     refute_same @socket, @conn.connection
   end
 
+  it "names the tube on every job where the server takes that, and counts it toward max-put-batch-bytes" do
+    named = job_line("abc", "65536 0 120 3 tube:emails")
+    @conn.stubs(:_read_batch_limits).returns(PUT_BATCH_LIMITS.merge(max_put_batch_bytes: 2 * named.bytesize, put_tube: true))
+    replies "INSERTED_BATCH 2", "INSERTED 1", "INSERTED 2", "INSERTED_BATCH 1", "INSERTED 3"
+    @client.tubes["emails"].put_batch([["abc"], ["abc"], ["abc"]])
+
+    assert_equal [put_batch_write(named, named), put_batch_write(named)], @writes # and no `use`
+  end
+
   it "splits a call by max-put-batch" do
     @conn.stubs(:_read_batch_limits).returns(PUT_BATCH_LIMITS.merge(max_put_batch: 2))
     replies "INSERTED_BATCH 2", "INSERTED 1", "INSERTED 2",
@@ -382,7 +391,7 @@ describe "Tuber::Connection#batch_limits" do
   it "reads the server's limits from stats" do
     limits = @conn.batch_limits
     assert limits.frozen?
-    assert_equal Tuber::Connection::BATCH_LIMIT_FIELDS.keys, limits.keys
+    assert_equal Tuber::Connection::BATCH_LIMIT_FIELDS.keys + [:put_tube], limits.keys
     assert_kind_of Integer, limits[:max_job_size]
     if limits[:max_put_batch]
       assert_kind_of Integer, limits[:max_put_batch_bytes]
@@ -405,6 +414,20 @@ describe "Tuber::Connection#batch_limits" do
     @conn.reconnect!
     @conn.connection.expects(:write).never
     assert_nil @conn.send(:_put_batch_chunk, [["65536 0 120 1", "x"]], limits)
+  end
+
+  it "says whether a put can name its tube by the server's version" do
+    {
+      "tuber 0.32.0" => true, "tuber 0.32.1-dev" => true, "tuber 0.100.0" => true, "tuber 1.0.0" => true,
+      "tuber 0.31.9" => false, "tuber 0.3.11" => false,
+      "1.13" => false, 1.13 => false, 33.0 => false, "1.13+7.gabc" => false, "other 0.32.0" => false, nil => false,
+    }.each do |version, takes_it|
+      @conn.reconnect!
+      @conn.stubs(:parse_response).returns(body: { 'version' => version })
+      assert_equal takes_it, @conn.batch_limits[:put_tube], version.inspect
+    ensure
+      @conn.unstub(:parse_response)
+    end
   end
 end
 

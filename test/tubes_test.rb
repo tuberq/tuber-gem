@@ -105,8 +105,8 @@ describe Tuber::Tubes do
   describe "for #used" do
     before do
       @beanstalk = Tuber.new(tuber_address)
-      @beanstalk.tubes.find('foo').put 'bar'
-      @beanstalk.tubes.find('bar').put 'foo'
+      @beanstalk.tubes.use('foo')
+      @beanstalk.tubes.use('bar')
     end
 
     it 'should retrieve used tube' do
@@ -114,7 +114,7 @@ describe Tuber::Tubes do
     end
 
     it 'should support dashed tubes' do
-      @beanstalk.tubes.find('der-bam').put 'foo'
+      @beanstalk.tubes.use('der-bam')
       assert_equal 'der-bam', @beanstalk.tubes.used.name
     end
   end # used

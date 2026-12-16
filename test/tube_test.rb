@@ -177,77 +177,73 @@ describe Tuber::Tube do
   describe "for #put with tuber tags" do
     before do
       @beanstalk = stub
-      @connection = stub(tube_used: 'baz')
-      @connection.define_singleton_method(:hold_tube) { |&block| block.call }
+      @connection = stub
       @beanstalk.stubs(:connection).returns(@connection)
-      @tubes = stub
-      @tubes.stubs(:use).with('baz').returns('baz')
-      @beanstalk.stubs(:tubes).returns(@tubes)
       @tube = Tuber::Tube.new(@beanstalk, 'baz')
     end
 
     it "should append idp tag as string" do
-      @connection.expects(:transmit).with("put 65536 0 120 4 idp:report\r\ndata").returns({status: "INSERTED", id: "1"})
+      @connection.expects(:put).with('baz', "65536 0 120 4 idp:report", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data", idp: "report"
     end
 
     it "should append idp tag with ttl as array" do
-      @connection.expects(:transmit).with("put 65536 0 120 4 idp:report:300\r\ndata").returns({status: "INSERTED", id: "1"})
+      @connection.expects(:put).with('baz', "65536 0 120 4 idp:report:300", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data", idp: ["report", 300]
     end
 
     it "should append con tag as string" do
-      @connection.expects(:transmit).with("put 65536 0 120 4 con:db\r\ndata").returns({status: "INSERTED", id: "1"})
+      @connection.expects(:put).with('baz', "65536 0 120 4 con:db", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data", con: "db"
     end
 
     it "should append con tag with limit as array" do
-      @connection.expects(:transmit).with("put 65536 0 120 4 con:db:3\r\ndata").returns({status: "INSERTED", id: "1"})
+      @connection.expects(:put).with('baz', "65536 0 120 4 con:db:3", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data", con: ["db", 3]
     end
 
     it "should append rate tag" do
-      @connection.expects(:transmit).with("put 65536 0 120 4 rate:shopify\r\ndata").returns({status: "INSERTED", id: "1"})
+      @connection.expects(:put).with('baz', "65536 0 120 4 rate:shopify", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data", rate: "shopify"
     end
 
     it "should say where the number goes when rate is given one" do
-      @connection.expects(:transmit).never
+      @connection.expects(:put).never
       error = assert_raises(ArgumentError) { @tube.put "data", rate: ["shopify", 500] }
       assert_match(/invalid rate:.*Rates#set/, error.message)
     end
 
     it "should append grp tag" do
-      @connection.expects(:transmit).with("put 65536 0 120 4 grp:batch-1\r\ndata").returns({status: "INSERTED", id: "1"})
+      @connection.expects(:put).with('baz', "65536 0 120 4 grp:batch-1", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data", grp: "batch-1"
     end
 
     it "should append aft tag" do
-      @connection.expects(:transmit).with("put 65536 0 120 4 aft:batch-0\r\ndata").returns({status: "INSERTED", id: "1"})
+      @connection.expects(:put).with('baz', "65536 0 120 4 aft:batch-0", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data", aft: "batch-0"
     end
 
     it "should append all five tags" do
-      @connection.expects(:transmit).with("put 65536 0 120 4 idp:key:60 con:db:2 rate:api grp:g1 aft:g0\r\ndata").returns({status: "INSERTED", id: "1"})
+      @connection.expects(:put).with('baz', "65536 0 120 4 idp:key:60 con:db:2 rate:api grp:g1 aft:g0", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data", idp: ["key", 60], con: ["db", 2], rate: "api", grp: "g1", aft: "g0"
     end
 
     it "should send plain put without tags" do
-      @connection.expects(:transmit).with("put 65536 0 120 4\r\ndata").returns({status: "INSERTED", id: "1"})
+      @connection.expects(:put).with('baz', "65536 0 120 4", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data"
     end
 
     it "takes every key tuber takes" do
       long = "k" * 200
-      @connection.expects(:transmit)
-                 .with("put 65536 0 120 4 idp:Az09+/;.$_()-x:0 con:#{long} grp:sym aft:42\r\ndata")
+      @connection.expects(:put)
+                 .with('baz', "65536 0 120 4 idp:Az09+/;.$_()-x:0 con:#{long} grp:sym aft:42", "data")
                  .returns({status: "INSERTED", id: "1"})
       @tube.put "data", idp: ["Az09+/;.$_()-x", 0], con: long, grp: :sym, aft: 42
     end
 
     it "takes numbers as anything that prints as a whole number" do
       duration = Struct.new(:seconds) { def to_s; seconds.to_s; end } # like ActiveSupport::Duration
-      @connection.expects(:transmit).with("put 5 300 4294967295 4 con:db:2\r\ndata").returns({status: "INSERTED", id: "1"})
+      @connection.expects(:put).with('baz', "5 300 4294967295 4 con:db:2", "data").returns({status: "INSERTED", id: "1"})
       @tube.put "data", pri: "5", delay: duration.new(300), ttr: 2**32 - 1, con: ["db", "2"]
     end
   end # put with tuber tags

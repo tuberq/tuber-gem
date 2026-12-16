@@ -199,6 +199,26 @@ class MiniTest::Unit::TestCase
     skip "requires a Tuber server with put-batch" unless $tuber_put_batch
   end
 
+  # Skips the current test unless a put can name its tube, with Tuber 0.32.0's
+  # `tube:` tag. It's asked with a put and not by its version, which the gem
+  # goes by.
+  def require_put_tube!
+    require_tuber!
+    if $tuber_put_tube.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        id = client.connection.transmit("put 0 0 60 1 tube:gemtest.put-tube\r\nx")[:id]
+        client.connection.transmit("delete #{id}")
+        $tuber_put_tube = true
+      rescue Tuber::BadFormatError
+        $tuber_put_tube = false
+      ensure
+        client.close
+      end
+    end
+    skip "requires a Tuber server whose puts can name their tube" unless $tuber_put_tube
+  end
+
   # Skips the current test unless the server has sessions (tuberq/tuber#53),
   # which it says by counting them in stats. Until
   # ghcr.io/tuberq/tuber:latest has them, these run only locally, against a
@@ -288,6 +308,27 @@ class MiniTest::Unit::TestCase
     end
     client.connection.singleton_class.prepend(recorder)
     sent
+  end
+
+  # Records the first line of everything the client writes to its sockets from
+  # now on, those the connection sends by itself included, while still sending
+  # it. Returns the array the lines are appended to.
+  #
+  # @example
+  #   lines = record_lines(@beanstalk)
+  #   tube.put "a job"
+  #   lines # => ["stats", "put 65536 0 120 5 tube:emails"]
+  #
+  def record_lines(client=nil)
+    lines = []
+    (client || @beanstalk).connection.singleton_class.prepend(Module.new do
+      define_method(:_write) do |data, **options|
+        lines << data[/\A[^\r\n]*/]
+        options.empty? ? super(data) : super(data, **options)
+      end
+      private :_write
+    end)
+    lines
   end
 
   # Records, each time +conn+ drops its socket, whether the dropping thread
