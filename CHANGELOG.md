@@ -4,7 +4,10 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
-## Unreleased
+## 0.21.0 (December 16 2026)
+
+For Tuber 0.32.0: a put names its tube, so threads can share a client, with no lock
+around it or client for each. And a worker rides out any outage of the server.
 
 **A worker now waits for a server that's away, for as long as it takes**, where it
 raised `Tuber::NotConnected` after about two seconds. If yours relies on that error to
