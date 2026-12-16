@@ -112,6 +112,10 @@ class Tuber
       max_job_size: 'max-job-size',
     }.freeze
 
+    # The first Tuber whose puts can name their tube, with a `tube:` tag. Its
+    # stats have nothing to say so but the version.
+    PUT_TUBE_VERSION = [0, 32].freeze
+
     # Errno names that mean "the server is not reachable right now" during a
     # connect attempt. Every one of them is worth another try: a host coming
     # back from a restart answers EHOSTUNREACH or ETIMEDOUT as readily as
@@ -181,8 +185,8 @@ class Tuber
         ObjectSpace.define_finalizer(self, Session.finalizer(@session))
       end
       @address = address || _host_from_env || Tuber.configuration.tuber_url
-      @mutex = Mutex.new
-      @tube_lock = Mutex.new
+      @mutex = FairLock.new
+      @tube_lock = FairLock.new
       @closed = false
       # The ids of the jobs the client was given and hasn't settled, so far as
       # it knows: a Hash for its keys. A Session's are those the server says it
@@ -263,7 +267,8 @@ class Tuber
     # Runs the block with the used tube kept as the block leaves it: another
     # thread that wants to use one waits until it ends. A put, peek or kick
     # goes to whichever tube the connection used last, so each is sent in here
-    # with the `use` before it (see Tuber::Tube#safe_use).
+    # with the `use` before it (see Tuber::Tube#safe_use). A put that names
+    # its tube has no need of it (see #put).
     #
     # It's a lock of its own, as #transmit takes the other for each command,
     # and to reconnect. Take this one first. A thread that has it already goes
@@ -384,8 +389,42 @@ class Tuber
       totals
     end
 
-    # Puts +jobs+ into the used tube, in order. Tube#put_batch is the way in:
-    # it uses the tube, fills in the defaults and serialises the bodies.
+    # Puts a job into +tube+. Tube#put is the way in: it fills in the defaults
+    # and serialises the body.
+    #
+    # From Tuber 0.32.0 the put names its tube, with a `tube:` tag, so it goes
+    # there whatever other threads are using, in one round trip. Any other
+    # server needs a `use` first, and the two kept together (see #hold_tube).
+    # It's never sent the tag: beanstalkd refuses the put and then reads the
+    # job's body as commands. So the first put on a socket asks for the
+    # server's stats, for its version (see #batch_limits).
+    #
+    # @param [String] tube The tube's name
+    # @param [String] args As a put takes them ("<pri> <delay> <ttr> <bytes>
+    #   [tags]"), without a `tube:`
+    # @param [String] body The body, serialised
+    # @yield To use the tube, when the server needs that
+    # @return [Hash] As #transmit returns for a put
+    # @api private Use Tube#put
+    #
+    def put(tube, args, body)
+      while _names_tube?(limits = batch_limits, tube)
+        response = _put_naming_tube(tube, args, body, limits)
+        return response if response
+        # The socket changed after the limits were read: read them again.
+      end
+
+      hold_tube do
+        yield
+        transmit(_put_command(args, body))
+      end
+    end
+
+    # Puts +jobs+ into +tube+, in order. Tube#put_batch is the way in: it fills
+    # in the defaults and serialises the bodies.
+    #
+    # Each job names the tube where the server takes that, and otherwise the
+    # tube is used first, as for #put. Callers are in #hold_tube for the second.
     #
     # When the server reports max-put-batch (see #batch_limits), the jobs go
     # as put-batch commands, in chunks under its limits. Otherwise, as on
@@ -396,8 +435,10 @@ class Tuber
     # Every error raised below is tagged Tuber::PutBatchFailure, with the
     # results of the jobs that got in and how many after them are in doubt.
     #
-    # @param [Array<Array(String, String)>] jobs [args, body] pairs: args as a
-    #   put takes them ("<pri> <delay> <ttr> <bytes> [tags]"), body serialised
+    # @param [String] tube The tube's name
+    # @param [Array<Array(String, String)>] jobs [args, body] pairs, each as
+    #   #put takes them
+    # @yield To use the tube, when the server needs that
     # @return [Array<Hash>] one result per job, each what #transmit returns for a put
     # @raise [Tuber::UnexpectedResponse] A job, or a whole chunk, was refused:
     #   the error put would raise
@@ -407,15 +448,22 @@ class Tuber
     #   connection failed. Nothing was resent.
     # @api private Use Tube#put_batch
     #
-    def put_batch(jobs)
+    def put_batch(tube, jobs)
       results = []
       in_flight = 0 # jobs sent whose reply hasn't been read
       return results if jobs.empty?
 
       _refuse_oversized_jobs!(jobs, batch_limits[:max_job_size])
+      untagged, tagged = jobs, nil
       draining_tries = MAX_RETRIES
       while results.size < jobs.size
         limits = batch_limits
+        if _names_tube?(limits, tube)
+          jobs = tagged ||= untagged.map { |args, body| [_name_tube(args, tube), body] }
+        else
+          jobs = untagged
+          yield
+        end
         unless limits[:max_put_batch]
           jobs.drop(results.size).each do |args, body|
             in_flight = 1
@@ -464,7 +512,7 @@ class Tuber
     # The server's limits for batch commands, from its stats: a frozen Hash
     # with :max_put_batch, :max_put_batch_bytes, :max_reserve_batch,
     # :max_delete_batch and :max_job_size, each nil when the server doesn't
-    # report it.
+    # report it. And :put_tube, whether a put can name its tube (see #put).
     #
     # Read once per socket, on the first call, and read again after a
     # reconnect: the new socket may reach a different server. A server
@@ -472,7 +520,7 @@ class Tuber
     # and must never be sent one: beanstalkd answers its first line
     # UNKNOWN_COMMAND, then reads each job as a command.
     #
-    # @return [Hash{Symbol => Integer, nil}]
+    # @return [Hash{Symbol => Integer, Boolean, nil}]
     # @example
     #   @conn.batch_limits[:max_put_batch] # => 1000, or nil on beanstalkd
     #
@@ -1036,17 +1084,60 @@ class Tuber
       @reserve_meta_socket = connection
     end
 
-    # Reads the server's stats and keeps the BATCH_LIMIT_FIELDS. Callers hold
-    # the mutex.
+    # Reads the server's stats and keeps the BATCH_LIMIT_FIELDS, and whether
+    # it's a Tuber whose puts can name their tube. Callers hold the mutex.
     #
-    # @return [Hash{Symbol => Integer, nil}]
+    # @return [Hash{Symbol => Integer, Boolean, nil}]
     def _read_batch_limits
       _write("stats\r\n")
       stats = parse_response('stats', _read_line)[:body]
       stats = {} unless stats.is_a?(Hash)
-      BATCH_LIMIT_FIELDS.to_h do |key, field|
+      limits = BATCH_LIMIT_FIELDS.to_h do |key, field|
         value = stats[field]
         [key, value.is_a?(Integer) && value > 0 ? value : nil]
+      end
+      # beanstalkd's version is a number alone, such as 1.13.
+      version = stats['version'].to_s[/\Atuber (\d+\.\d+)/, 1]
+      limits[:put_tube] = !version.nil? && (version.split('.').map(&:to_i) <=> PUT_TUBE_VERSION) >= 0
+      limits
+    end
+
+    # Whether a put into +tube+ can name it, on the server +limits+ came from.
+    # Not a name tuber wouldn't take: it could add a tag of its own to the put,
+    # or end the line. Used instead, it's refused as it always was.
+    def _names_tube?(limits, tube)
+      limits[:put_tube] && tube.bytesize <= Tube::MAX_KEY_BYTES && tube.b.match?(Tube::KEY)
+    end
+
+    # A put's args with the tag that names its tube.
+    def _name_tube(args, tube)
+      "#{args} tube:#{tube}"
+    end
+
+    # Whether +limits+ are those of the server the socket reaches now. Callers
+    # hold the mutex, so that it stays so until what depends on it is sent.
+    def _still_on?(limits)
+      socket, current = @batch_limits
+      socket.equal?(connection) && current.equal?(limits)
+    end
+
+    # Sends a put that names its tube. Nothing is resent after a dropped
+    # connection, as for any put.
+    #
+    # @param [Hash] limits The #batch_limits that said the server takes it
+    # @return [Hash, nil] As #transmit returns for a put. nil, sending nothing,
+    #   when the socket isn't the one +limits+ were read on: it may reach a
+    #   server that doesn't take the tag.
+    def _put_naming_tube(tube, args, body, limits)
+      command = _put_command(_name_tube(args, tube), body)
+      _with_retry(retransmit: false) do
+        @mutex.synchronize do
+          _raise_not_connected! unless connection
+          return nil unless _still_on?(limits)
+
+          _write(command + "\r\n")
+          parse_response(command, _read_line)
+        end
       end
     end
 
@@ -1139,8 +1230,7 @@ class Tuber
       _with_retry(retransmit: false) do
         @mutex.synchronize do
           _raise_not_connected! unless connection
-          socket, current = @batch_limits
-          return nil unless socket.equal?(connection) && current.equal?(limits)
+          return nil unless _still_on?(limits)
 
           frame_bytes = chunk.sum { |args, body| _put_batch_job_bytes(args, body) }
           cmd = "put-batch #{chunk.size} #{frame_bytes}"

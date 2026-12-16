@@ -106,8 +106,26 @@ The above options are all defaults, so only include a configuration block if you
 
 #### Sharing a client between threads
 
-Threads can share a client to put jobs, peek, kick and read stats. Its commands go
-out one at a time, and each put reaches its own tube whatever the others are using.
+Threads can share a client to put jobs, peek, kick and read stats, so a web process
+needs only one, with no lock around it:
+
+```ruby
+module Queue
+  def self.client
+    @client ||= Tuber.new
+  end
+end
+
+Queue.client.tubes["emails"].put(body) # from any thread
+```
+
+Its commands go out one at a time, each thread in turn, and each put reaches its own
+tube whatever the others are using. From Tuber 0.32.0 the put names its tube, so it's
+one round trip however often the tube changes; the first put on a connection asks for
+the server's `stats`, to know its version. Any other server needs a `use` before a
+put to another tube than the last, and the gem keeps the two together.
+
+Make the client after the process forks, as each process needs its own.
 
 Give each thread that reserves a client of its own:
 

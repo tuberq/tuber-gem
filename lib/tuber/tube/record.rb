@@ -40,6 +40,11 @@ class Tuber
 
     # Inserts job with specified body onto tube.
     #
+    # Threads can share a client and put to different tubes: each job goes to
+    # its own tube. From Tuber 0.32.0 the put says which, in one round trip.
+    # Otherwise a `use` goes first when the tube isn't the one in use, and
+    # other threads' puts wait for the two.
+    #
     # @param [String] body The data to store with this job.
     # @param [Hash{String => Integer}] options The settings associated with this job.
     # @option options [Integer] pri priority for this job
@@ -61,11 +66,9 @@ class Tuber
     # @api public
     def put(body, options={})
       serialized_body = config.job_serializer.call(body)
-      # Built, and so checked, before anything is sent. Binary, as put_batch
-      # sends it, so a body that isn't valid in its own encoding, or is in
-      # one ASCII can't mix with, goes as the bytes it is.
-      command = "put #{put_args(serialized_body, options)}\r\n".b << serialized_body.b
-      safe_use { transmit(command) }
+      # Built, and so checked, before anything is sent.
+      args = put_args(serialized_body, options)
+      client.connection.put(name, args, serialized_body) { client.tubes.use(name) }
     end
 
     # Inserts many jobs onto the tube, in order.
@@ -127,11 +130,9 @@ class Tuber
       end
       return [] if prepared.empty?
 
-      safe_use { client.connection.put_batch(prepared) }
-    rescue Tuber::UnexpectedResponse, Tuber::NotConnected, IOError, SystemCallError => ex
-      # Not tagged yet, it came from the `use` before any job was sent.
-      PutBatchFailure.tag(ex, [], 0) unless ex.is_a?(PutBatchFailure)
-      raise
+      client.connection.hold_tube do
+        client.connection.put_batch(name, prepared) { client.tubes.use(name) }
+      end
     end
 
     # Keys for idp:, con:, rate:, grp: and aft: follow tuber's tube-name rules

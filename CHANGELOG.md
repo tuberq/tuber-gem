@@ -4,7 +4,10 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
-## Unreleased
+## 0.21.0 (December 16 2026)
+
+For Tuber 0.32.0: a put names its tube, so threads can share a client, with no lock
+around it or client for each. And a worker rides out any outage of the server.
 
 **A worker now waits for a server that's away, for as long as it takes**, where it
 raised `Tuber::NotConnected` after about two seconds. If yours relies on that error to
@@ -15,6 +18,10 @@ exit, set `config.wait_for_server = false`.
 * `config.on_outage` is called with a `Tuber::Outage` once an outage has lasted `config.outage_after` seconds (30), and again when it's over, for an error tracker.
 * Fix jobs going to the wrong tube when threads share a client. A put sends `use <tube>` and then the job, and another thread's `use` could come between the two, as the lock around them was each `Tuber::Tube`'s own. The job went to the other thread's tube without an error, and so could a whole `put_batch`. `peek` and `kick` could act on the wrong tube too. Two threads changing tubes at once, or a reconnect just then, could also leave the gem wrong about which tube was in use, and every put to that tube then went to another until the next change. It was rare: a few puts in 20,000, in a test made to provoke it. The lock is now the connection's. Threads that reserve still each need a client of their own. [More](README.md#sharing-a-client-between-threads).
 * `connection.transmit("use <tube>")` is noticed, so a put to the tube used before it no longer goes to that one.
+* From Tuber 0.32.0 a put names its tube, with `tube:`, and so does each job of a `put_batch`. It can't go to another, whatever else is sent on the connection, and changing tubes costs no `use`. The first put on each connection asks for the server's `stats`, for its version. On 0.32.0 that takes the place of the first `use`. An older Tuber and beanstalkd still need the `use`, so there it's one round trip more for each connection. Two things differ on 0.32.0:
+  * `tubes.used` is no longer the tube of the last put. Call `tubes.use` before sending a `peek-ready` or `kick` with `connection.transmit`. `tube.peek` and `tube.kick` do it themselves.
+  * `tube.stats` raises `Tuber::NotFoundError` for a tube that's empty and has no worker, even for the client that last put to it. The `use` kept that one tube.
+* Threads that share a client get it in turn. One that put jobs in a loop kept the others waiting until it was done, unless it stopped for something else between them, such as a database query.
 
 ## 0.20.0 (December 15 2026)
 

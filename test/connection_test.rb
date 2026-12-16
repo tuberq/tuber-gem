@@ -978,7 +978,7 @@ describe Tuber::Connection do
 
     it "doesn't take a reply cut off partway for a whole one" do
       @client = Tuber.new(start_answering('INSER'))
-      err = assert_raises(EOFError) { @client.tubes['default'].put('a job') }
+      err = assert_raises(EOFError) { @client.connection.transmit("put 0 0 60 5\r\na job") }
       assert_match(/partway through a reply/, err.message)
     end
   end # not a reply
@@ -1738,6 +1738,7 @@ describe Tuber::Connection do
       @beanstalk = Tuber.new(tuber_address) # cleared by the suite's teardown
       @bc = @beanstalk.connection
       @tube = @beanstalk.tubes["gemtest.meta.#{rand(1 << 30)}"]
+      @beanstalk.tubes.use(@tube.name)
       @beanstalk.tubes.watch!(@tube.name)
     end
 
@@ -1873,6 +1874,7 @@ describe Tuber::Connection do
     before do
       @client = Tuber.new(tuber_address)
       @tube = @client.tubes["gemtest.parser.#{rand(1 << 30)}"]
+      @client.tubes.use(@tube.name)
       @ids = []
     end
 
