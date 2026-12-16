@@ -265,9 +265,11 @@ class Tuber
     #  @conn.tubes.use("some-tube")
     #
     def use(tube)
-      return tube if last_used == tube
-      transmit("use #{tube}")
-      self.last_used = tube
+      client.connection.hold_tube do
+        # The connection records it as last used.
+        transmit("use #{tube}") unless last_used == tube.to_s
+      end
+      tube
     rescue BadFormatError
       raise InvalidTubeName, "Tube cannot be named '#{tube}'"
     end

@@ -104,6 +104,22 @@ The above options are all defaults, so only include a configuration block if you
 @tuber.close
 ```
 
+#### Sharing a client between threads
+
+Threads can share a client to put jobs, peek, kick and read stats. Its commands go
+out one at a time, and each put reaches its own tube whatever the others are using.
+
+Give each thread that reserves a client of its own:
+
+- **A `reserve` keeps the connection until a job arrives**, so other threads'
+  commands wait for it, a `delete` or a `touch` included.
+- **`Tuber::DeadlineSoonError` is about any job the client holds**, so one thread
+  would be told of another's. `jobs.touch_all` and `jobs.keep_alive` touch them all
+  too.
+
+The clients need no session names: each has a [session](#keeping-jobs-when-the-connection-drops)
+of its own.
+
 #### Unix sockets
 
 `unix:` and a path connects to a server on the same machine by a Unix socket,

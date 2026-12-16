@@ -178,6 +178,7 @@ describe Tuber::Tube do
     before do
       @beanstalk = stub
       @connection = stub(tube_used: 'baz')
+      @connection.define_singleton_method(:hold_tube) { |&block| block.call }
       @beanstalk.stubs(:connection).returns(@connection)
       @tubes = stub
       @tubes.stubs(:use).with('baz').returns('baz')
