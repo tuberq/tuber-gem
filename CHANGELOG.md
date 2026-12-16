@@ -4,7 +4,10 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
-## Unreleased
+## 0.22.0 (December 17 2026)
+
+For Tuber 0.33.0: an `idp:` key can be held only until a worker reserves the job, so
+that a change made while it runs queues another. **Update Tuber first** if you use it.
 
 * `put "7", idp: ["product-7", :until_reserved]` holds the key only until a worker reserves the job, for Tuber 0.33.0. A put while that job runs queues another, and more puts are duplicates of that one, so a change made after the running job read its data isn't missed. `put_batch` and schedules take it too. An older Tuber raises `Tuber::BadFormatError` and queues nothing. `stats`, `reserve_stats` and `stats_idp` have `idempotency_until`, `"deleted"` or `"reserved"`. [More](README.md#unique-jobs--idempotency-tuber-only).
 * `job.stats.groups` is an Array of the groups a job is in, for Tuber 0.33.0, where a put that's an `idp:` duplicate adds its `grp:` to the job already there. `group` is still the first. [More](README.md#job-dependencies-tuber-only).
