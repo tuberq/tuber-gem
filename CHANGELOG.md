@@ -4,6 +4,13 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+* `put "7", idp: ["product-7", :until_reserved]` holds the key only until a worker reserves the job, for Tuber 0.33.0. A put while that job runs queues another, and more puts are duplicates of that one, so a change made after the running job read its data isn't missed. `put_batch` and schedules take it too. An older Tuber raises `Tuber::BadFormatError` and queues nothing. `stats`, `reserve_stats` and `stats_idp` have `idempotency_until`, `"deleted"` or `"reserved"`. [More](README.md#unique-jobs--idempotency-tuber-only).
+* `job.stats.groups` is an Array of the groups a job is in, for Tuber 0.33.0, where a put that's an `idp:` duplicate adds its `grp:` to the job already there. `group` is still the first. [More](README.md#job-dependencies-tuber-only).
+* `tube.kick_buried(100, before: started)` kicks only the jobs buried before a time, for Tuber 0.32.0, so that kicking a lot of them a few at a time doesn't come round to those that failed again. An older Tuber raises `Tuber::BadFormatError` and kicks none.
+* The README says what Tuber 0.32.0 does with a put, or a schedule's fire, whose `idp:` key a buried job has: it kicks the job, and the put's `state:` is `"KICKED"`. Look for code that checks it for `"BURIED"`.
+
 ## 0.21.0 (December 16 2026)
 
 For Tuber 0.32.0: a put names its tube, so threads can share a client, with no lock

@@ -50,7 +50,10 @@ class Tuber
     # @option options [Integer] pri priority for this job
     # @option options [Integer] ttr time to respond for this job
     # @option options [Integer] delay delay for this job
-    # @option options [String, Array] idp idempotency key, or [key, ttl] pair
+    # @option options [String, Array] idp idempotency key: no other job with it
+    #   is queued in this tube until this one is deleted. As [key, ttl], until
+    #   that many seconds after. As [key, :until_reserved], only until a worker
+    #   reserves this one (Tuber 0.33.0+: an older one refuses the put)
     # @option options [String, Array] con concurrency key, or [key, limit] pair
     # @option options [String] rate rate key: how often its jobs start is set
     #   with Tuber::Rates#set (Tuber 0.24.0+: an older one refuses the put)
@@ -62,6 +65,7 @@ class Tuber
     # @example
     #   @tube.put "data", pri: 1000, ttr: 10, delay: 5
     #   @tube.put "data", idp: "report", con: ["db", 3], grp: "batch-1", aft: "batch-0"
+    #   @tube.put "data", idp: ["product-7", :until_reserved]
     #
     # @api public
     def put(body, options={})
@@ -97,8 +101,9 @@ class Tuber
     #   them; options may be left out. A Hash is not a pair: bodies can be
     #   Hashes, so one couldn't be told from its options.
     # @return [Array<Hash{Symbol => String}>] one result per job, each what
-    #   #put returns: +state: "READY"+ (or the original's state) for an +idp:+
-    #   duplicate. An empty list returns [] without sending anything.
+    #   #put returns: +state: "READY"+ (or the original's state, or "KICKED"
+    #   if it was buried) for an +idp:+ duplicate. An empty list returns []
+    #   without sending anything.
     # @raise [Tuber::UnexpectedResponse] The error #put would raise, e.g.
     #   OutOfStorageError. A Tuber::PutBatchFailure.
     # @raise [Tuber::JobTooBigError] A body is over the server's max-job-size.
@@ -161,8 +166,8 @@ class Tuber
     # @api private
     def self.tags(options)
       tags = []
-      tags << keyed_tag(:idp, options[:idp], min: 0) if options[:idp]
-      tags << keyed_tag(:con, options[:con], min: 1) if options[:con]
+      tags << idp_tag(options[:idp]) if options[:idp]
+      tags << con_tag(options[:con]) if options[:con]
       tags << rate_tag(options[:rate]) if options[:rate]
       tags << "grp:#{key(:grp, options[:grp])}" if options[:grp]
       tags << "aft:#{key(:aft, options[:aft])}" if options[:aft]
@@ -179,14 +184,16 @@ class Tuber
     #
     # @param [Symbol] name The option, for the error message
     # @param [Object] value Its value
+    # @param [String] other What else the option takes, for the error message
     # @return [String]
     # @raise [ArgumentError] It isn't a whole number tuber would take
     # @api private
-    def self.number(name, value)
+    def self.number(name, value, other = nil)
       text = value.to_s
       return text if text.match?(/\A\d+\z/) && text.to_i <= MAX_NUMBER
 
-      raise ArgumentError, "invalid #{name}: #{value.inspect}: a whole number from 0 to #{MAX_NUMBER}"
+      raise ArgumentError, "invalid #{name}: #{value.inspect}: a whole number from 0 to #{MAX_NUMBER}" \
+                           "#{", or #{other}" if other}"
     end
 
     # A time as tuber takes one, to the nanosecond it keeps: a page of
@@ -220,24 +227,40 @@ class Tuber
                            "digits and - + / ; . $ _ ( ), not starting with -"
     end
 
-    # An idp: or con: tag: a key, or a [key, n] pair with n at least +min+.
+    # An idp: tag: a key, a [key, ttl] pair, or [key, :until_reserved]. The
+    # last can be a String too, as from a config file, spelt either way.
     #
     # @return [String]
     # @raise [ArgumentError]
     # @api private
-    def self.keyed_tag(name, value, min:)
-      return "#{name}:#{key(name, value)}" unless value.is_a?(Array)
-
+    def self.idp_tag(value)
+      return "idp:#{key(:idp, value)}" unless value.is_a?(Array)
       unless value.size == 2
-        raise ArgumentError, "invalid #{name}: #{value.inspect}: a key, or a [key, #{name == :idp ? 'ttl' : 'limit'}] pair"
+        raise ArgumentError, "invalid idp: #{value.inspect}: a key, a [key, ttl] pair or [key, :until_reserved]"
       end
-      raw_key, n = value
-      n = number(name, n)
-      raise ArgumentError, "invalid #{name}: #{value.inspect}: the limit must be at least #{min}" if n.to_i < min
 
-      "#{name}:#{key(name, raw_key)}:#{n}"
+      raw_key, held = value
+      held = held.to_s.tr('_', '-') == 'until-reserved' ? 'until-reserved' : number(:idp, held, ':until_reserved')
+      "idp:#{key(:idp, raw_key)}:#{held}"
     end
-    private_class_method :keyed_tag
+    private_class_method :idp_tag
+
+    # A con: tag: a key, or a [key, limit] pair.
+    #
+    # @return [String]
+    # @raise [ArgumentError]
+    # @api private
+    def self.con_tag(value)
+      return "con:#{key(:con, value)}" unless value.is_a?(Array)
+      raise ArgumentError, "invalid con: #{value.inspect}: a key, or a [key, limit] pair" unless value.size == 2
+
+      raw_key, limit = value
+      limit = number(:con, limit)
+      raise ArgumentError, "invalid con: #{value.inspect}: the limit must be at least 1" if limit.to_i < 1
+
+      "con:#{key(:con, raw_key)}:#{limit}"
+    end
+    private_class_method :con_tag
 
     # A rate: tag: a key with no number, unlike idp: and con:, so a pair gets
     # an error saying where the number goes.
@@ -303,18 +326,31 @@ class Tuber
     # +:reason+ only those buried for it. Unlike #kick it never kicks delayed
     # jobs. (Tuber after 0.30.0.)
     #
+    # To kick a lot of jobs a few at a time, give each call the time you
+    # started as +:before+, until one returns 0. A job that fails again is
+    # buried again behind the rest, so without it the calls come round to the
+    # same jobs and never run out.
+    #
     # @param [Integer] count The most jobs to kick
+    # @param [Time, String] before Kick only jobs buried before this (Tuber
+    #   0.32.0+)
     # @param [Exception, Class, String] reason As given to Tuber::Job#bury,
     #   and matched whole
     # @return [Integer] Number of jobs kicked
     # @raise [Tuber::UnknownCommandError] The server has no kick-buried
-    # @raise [ArgumentError] A count or reason tuber would refuse
+    # @raise [Tuber::BadFormatError] The server has no +before+: none were
+    #   kicked
+    # @raise [ArgumentError] A count, time or reason tuber would refuse
     # @example
     #   @tube.kick_buried(1000, reason: KeyError) # => 12
+    # @example Kicking every buried job, 100 at a time
+    #   started = Time.now
+    #   sleep 10 until @tube.kick_buried(100, before: started).zero?
     #
     # @api public
-    def kick_buried(count = 1, reason: nil)
+    def kick_buried(count = 1, before: nil, reason: nil)
       command = "kick-buried #{name} #{Tube.number(:count, count)}"
+      command += " before=#{Tube.time(:before, before)}" if before
       command += " reason=#{Job.reason(reason)}" if reason
       transmit(command)[:id].to_i
     end
@@ -387,14 +423,17 @@ class Tuber
     # Its fields: +id+, the job's id; +state+, "ready", "reserved", "delayed"
     # or "buried", or "deleted" for a key in cooldown, whose job is gone;
     # +cooldown_left+, the seconds until the cooldown ends, 0 unless it's
-    # deleted; and +tube+ and +key+, as asked for.
+    # deleted; +idempotency_until+, what ends the job's hold on the key,
+    # "deleted" or, for one put with +:until_reserved+, "reserved" (Tuber
+    # 0.33.0+, nil before); and +tube+ and +key+, as asked for.
     #
     # The answer can be out of date by the time a put follows it. To queue a
     # job unless one is queued, just put it with the key.
     #
-    # @param [String] key The `idp:` key, as given to #put's +idp:+, without a TTL
+    # @param [String] key The `idp:` key, as given to #put's +idp:+, on its own
     # @return [Tuber::StatStruct, nil] nil when the key names no job here, so
-    #   a put with it would queue a new one
+    #   a put with it would queue a new one. That's so while a job put with
+    #   +:until_reserved+ is reserved.
     # @raise [ArgumentError] +key+ isn't a key tuber would take
     # @raise [Tuber::UnknownCommandError] The server is a tuber older than
     #   0.23.0. From beanstalkd it's Tuber::BadFormatError.

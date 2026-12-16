@@ -271,6 +271,14 @@ describe Tuber::Schedules do
       assert_equal 0, stats.buried_streak
     end
 
+    it "takes an idp: key held until a worker reserves the job" do
+      require_until_reserved!
+      @schedules.sync(@owner) do |s|
+        s.add "poll", tube: "gemtest.sched", every: 3600, body: "b", idp: ["poll", :until_reserved]
+      end
+      assert_equal "idp:poll:until-reserved", @schedules.stats(@owner, "poll").tags
+    end
+
     it "reads times whether the server quotes them or not" do
       # Tuber quotes them after 0.30.0, and left them bare up to it.
       ['%s', '"%s"'].each do |as_sent|
@@ -368,6 +376,11 @@ describe Tuber::Schedules::Builder do
     assert_equal "nightly splat.maintenance 1024 0 120 2 idp:nightly:300 con:maintenance catchup:300 " \
                  "0 2 * * * Australia/Melbourne", entry.line
     assert_equal Encoding::BINARY, entry.body.encoding
+  end
+
+  it "writes an idp: key held until a worker reserves the job" do
+    @builder.add "poll", tube: "t", every: 60, body: "b", idp: ["poll", :until_reserved]
+    assert_equal "poll t 65536 0 120 1 idp:poll:until-reserved every 60s", @builder.entries.first.line
   end
 
   it "writes a rate: key with the other tags" do
