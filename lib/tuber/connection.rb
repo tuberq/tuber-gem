@@ -200,6 +200,7 @@ class Tuber
       @reserve_meta = true
       @reserve_meta_socket = nil
       @key_defaults = {}
+      @given_up_on = nil # the last lost socket the tries ran out on (see #_replace_socket)
       @reserves = false # a worker's, once it has sent a reserve
       @outage = nil
 
@@ -1578,6 +1579,11 @@ class Tuber
     # the new one, holding the mutex throughout as #_heal_lost_connection
     # does. Two threads whose commands failed on the same socket make one new
     # socket between them: the second finds it already replaced and uses it.
+    # If it couldn't be, they don't each spend a set of tries on it either:
+    # once one thread's have run out the others make one connect apiece, as
+    # any later command does (see #_heal_lost_connection), or the last would
+    # wait for all the rest's. A Backoff has no tries to spend, so a command
+    # with one waits as it would have.
     #
     # @param [TCPSocket, nil] socket The socket the command was sent on
     # @param [Boolean] init Whether to replay the tube state
@@ -1595,12 +1601,21 @@ class Tuber
       @mutex.synchronize do
         return unless @connection.nil? || @connection.equal?(socket)
 
-        _drop_socket
-        if spent_by
-          tries -= 1
-          _raise_not_connected!(spent_by) unless tries > 0 && _wait_to_retry(retry_interval)
+        if @connection.nil? && socket && socket.equal?(@given_up_on) && !retry_interval.is_a?(Backoff)
+          return _reconnect(tries: 1, retry_interval: retry_interval, init: init)
         end
-        _reconnect(tries: tries, retry_interval: retry_interval, init: init)
+
+        _drop_socket
+        begin
+          if spent_by
+            tries -= 1
+            _raise_not_connected!(spent_by) unless tries > 0 && _wait_to_retry(retry_interval)
+          end
+          _reconnect(tries: tries, retry_interval: retry_interval, init: init)
+        rescue NotConnected
+          @given_up_on = socket
+          raise
+        end
       end
     end
 

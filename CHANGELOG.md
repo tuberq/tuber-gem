@@ -4,15 +4,17 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
-## Unreleased
+## 0.23.0 (December 17 2026)
 
 For Tuber 0.34.0: cancelling a stuck job, and `process!` giving a kicked job its
-retries again.
+retries again. And a fix for threads that share a client, which waited for each
+other's reconnects when the server went away.
 
 * `@tuber.jobs.cancel(42)` deletes a job whatever its state, even one another worker has reserved, for Tuber 0.34.0. It's for a job that's stuck, as when its worker hangs but keeps touching it, or went away and left it in a session. It returns false if there's no such job. It doesn't stop the work: the worker finds out when it next touches, deletes, releases or buries the job, which raise `Tuber::NotFoundError`. The job's `idp:` key starts no cooldown. It isn't sent again if the connection drops before the answer. Beanstalkd and older Tubers raise `Tuber::UnknownCommandError`. [More](README.md#cancelling-a-stuck-job-tuber-0340).
 * `jobs.process!` counts a job's `max_retries` from its last kick, on Tuber 0.34.0, so a job buried for running out of retries, then kicked once its bug is fixed, has all of them again. It went by all the job's releases, which a kick doesn't reset, so the job was buried again the first time it failed. Beanstalkd and older Tubers don't keep that count, so there it's as before. `job.stats.releases_since_kick`, and `reserve_stats`' and `list_buried`'s, have the count. [More](README.md#listing-buried-jobs-and-retrying-some-after-tuber-0300).
 * `keep_alive`'s warning that it lost a job says that the job may have been cancelled.
 * The README says what Tuber 0.34.0 does with a put whose `idp:` key a buried job has, when tuber can't read that job's body: it takes the put's, and the state is `"KICKED"`. 0.32.0 and 0.33.0 leave it buried, and the state is `"BURIED"`.
+* Fix threads that share a client waiting for each other's reconnects when the server goes away. Those whose commands failed on the connection just lost each made the full set of connect tries, one thread after another: 2 seconds each with the default settings, so the last of 8 raised `Tuber::NotConnected` after up to 16, and 15 seconds each with `connect_retries = 15`. Now the first spends the tries and the others make one connect apiece, as later commands do.
 
 ## 0.22.0 (December 17 2026)
 

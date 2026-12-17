@@ -1239,6 +1239,64 @@ describe Tuber::Connection do
       assert_equal accepted + 1, @proxy.accepted
     end
 
+    # Runs +count+ threads that each send the block's command on the socket the
+    # server just closed, and all fail on it before one of them reconnects.
+    # Returns what each raised.
+    def all_lose_one_socket(count)
+      arrived = Queue.new
+      go = Queue.new
+      @client.connection.singleton_class.prepend(Module.new do
+        define_method(:_replace_socket) do |socket, **options|
+          arrived << socket
+          go.pop
+          super(socket, **options)
+        end
+        private :_replace_socket
+      end)
+      threads = Array.new(count) do
+        Thread.new do
+          yield
+          nil
+        rescue StandardError => e
+          e
+        end
+      end
+      sockets = Array.new(count) { Timeout.timeout(5) { arrived.pop } }
+      assert_equal 1, sockets.uniq.size
+      $connects = []
+      count.times { go << true }
+      threads.map { |t| Timeout.timeout(10) { t.value } }
+    end
+
+    it "spends the tries once however many threads lost the connection" do
+      # Each made every try, one thread after another, so with a client shared
+      # by a web process's threads the last of eight waited sixteen seconds.
+      @proxy.stop
+
+      errors = all_lose_one_socket(3) do
+        @client.connection.transmit('list-tube-used', retry_interval: 0.01)
+      end
+
+      errors.each do |err|
+        assert_kind_of Tuber::NotConnected, err
+        assert_kind_of Errno::ECONNREFUSED, err.cause
+      end
+      # The first thread's, then one for each of the others, as for any
+      # command once the tries have run out.
+      assert_equal Tuber::Connection::MAX_RETRIES + 2, $connects.size
+    end
+
+    it "has the full set of tries again for the next connection it loses" do
+      lose_connection
+      @proxy.start
+      @client.tubes.used
+      $connects = []
+
+      lose_connection
+
+      assert_equal Tuber::Connection::MAX_RETRIES, $connects.size
+    end
+
     it "stays closed when #close runs while a command retries its reconnect" do
       # A shutdown during an outage. The command waiting between connect
       # attempts used to reconnect once the server was back, replay the tube

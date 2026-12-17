@@ -2,5 +2,5 @@
 
 class Tuber
   # Current version of gem.
-  VERSION = "0.22.0"
+  VERSION = "0.23.0"
 end
