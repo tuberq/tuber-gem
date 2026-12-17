@@ -220,6 +220,25 @@ class MiniTest::Unit::TestCase
     skip "requires Tuber 0.33.0" unless $tuber_until_reserved
   end
 
+  # Skips the current test unless the server has cancel, and with it
+  # releases-since-kick: both came in Tuber 0.34.0, and an older one answers
+  # cancel UNKNOWN_COMMAND. There's no job 0, so it cancels nothing.
+  def require_cancel!
+    require_tuber!
+    if $tuber_cancel.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        client.jobs.cancel(0)
+        $tuber_cancel = true
+      rescue Tuber::UnknownCommandError
+        $tuber_cancel = false
+      ensure
+        client.close
+      end
+    end
+    skip "requires Tuber 0.34.0" unless $tuber_cancel
+  end
+
   # What a bury with a reason sends: without it as well, to a server that
   # refuses one.
   def bury_commands(id, pri, reason)
