@@ -507,6 +507,7 @@ puts job.body
 puts job.tube
 puts job.stats.state  # => 'reserved'
 puts job.reserve_stats.releases  # => 2, as of the reserve (Tuber 0.20.0+)
+puts job.reserve_stats.releases_since_kick  # => 0 if it was kicked after those (Tuber 0.34.0+)
 puts job.reserve_stats.time_ready  # => 4, the seconds it was ready before that (Tuber 0.25.0+)
 
 job.touch    # extend ttr (see below for work that outlasts it)
@@ -612,6 +613,37 @@ it raises, as `kick` does, since jobs may have been kicked already.
 each one's `time_left`. Beanstalkd and older Tubers raise
 `Tuber::UnknownCommandError` for all three.
 
+A worker that gives up on a job after so many tries should count them with
+`releases_since_kick`, not `releases`. It goes back to 0 when the job is kicked, so
+a job buried for using up its tries, then kicked once the bug is fixed, has all its
+tries again (Tuber 0.34.0+). `releases` never goes back, so with it the job is
+buried again the first time it fails. Beanstalkd and older Tubers have only
+`releases`. `process!` [does this](#automatic-processing) itself.
+
+#### Cancelling a stuck job (Tuber 0.34.0+)
+
+A job whose worker hangs but keeps touching it, or went away and left it in a
+[session](#keeping-jobs-when-the-connection-drops), can stay reserved for hours,
+with its `con:` and `idp:` keys. `delete` from another client is
+`Tuber::NotFoundError`, but `cancel` deletes a job in any state, whoever has it:
+
+```ruby
+@tuber.jobs.cancel(42)  # => true
+@tuber.jobs.cancel(42)  # => false, there's no such job
+```
+
+**It doesn't stop the work.** The worker finds out when it next touches, deletes,
+releases or buries the job, which raise `Tuber::NotFoundError`, and its `con:` key
+is free at once, so another job with that key can start beside it. To stop the
+work, stop the worker.
+
+The work wasn't finished, so its `idp:` key starts no cooldown, and a put with that
+key queues a new job. The job leaves its `grp:` groups, so `aft:` jobs waiting on
+one it was last in can run: cancel them first if they shouldn't. If the connection
+drops before the answer it raises, rather than send it again and get `false` for a
+job the first one cancelled. Beanstalkd and older Tubers raise
+`Tuber::UnknownCommandError`.
+
 #### Jobs that outlast their TTR
 
 A TTR long enough for the longest job is also how long that job is stuck when its
@@ -645,8 +677,9 @@ settled. On beanstalkd, which has no `touch-all`, it touches each job instead.
   work that's only slow can then run twice, and a worker that's stuck stays stuck
   until something restarts it.
 - **It warns** when it stops at `max`, and when a job was lost all the same, since
-  another worker may then be running it too. That goes to `config.logger`, or to
-  standard error without one.
+  another worker may then be running it too, unless it was
+  [cancelled](#cancelling-a-stuck-job-tuber-0340). That goes to `config.logger`, or
+  to standard error without one.
 
 #### Automatic processing
 
@@ -667,6 +700,8 @@ end
 The loop reserves a job, calls the matching handler, then: deletes on success, releases on `retry_on` errors, and buries on other exceptions. A handler that releases, buries or deletes its own job keeps that choice: the loop leaves the job alone. Raise `AbortProcessingError` to stop the loop.
 
 A job the loop buries has the error's class as its reason, so `stats.bury_reason` is `"KeyError"`, say (after Tuber 0.30.0). For a job that ran out of retries it's the last error's.
+
+`max_retries` counts the releases since the job was last kicked, so kicking a job that ran out of retries gives it all of them again (Tuber 0.34.0+). Beanstalkd and older Tubers don't keep that count, so there the loop counts all of a job's releases, and a job kicked after running out is buried again the first time it fails.
 
 From Tuber 0.20.0 a job the loop deletes, releases for a retry or buries costs two round trips: the reserve, and the delete, release or bury. The tube that picks the handler, and the release count and pri a retry needs, come with the job. A job whose retries are used up costs a `stats-job` more, to check that it's still there before it's buried. From beanstalkd or an older Tuber, the tube, the release count and each pri cost a `stats-job` as well. A bury costs one round trip more from beanstalkd or a Tuber up to 0.30.0, which refuse its reason.
 
@@ -733,7 +768,7 @@ Prevent duplicate jobs with the `idp:` (idempotency key) option. If a job with t
 
 The key is scoped to the tube and cleared when the job is deleted, so the same key can be reused afterwards.
 
-If the job is buried, the put kicks it and the state is `"KICKED"`, so asking for the work again tries it again (Tuber 0.32.0+). It runs with its own body, not the new put's. Up to Tuber 0.31.0 the state is `"BURIED"` and nothing runs until the job is kicked or deleted.
+If the job is buried, the put kicks it and the state is `"KICKED"`, so asking for the work again tries it again (Tuber 0.32.0+). It runs with its own body, not the new put's, unless tuber can't read that, as when the disk damaged it: then it takes the put's body (Tuber 0.34.0+). Up to Tuber 0.31.0 the state is `"BURIED"` and nothing runs until the job is kicked or deleted, and so it is in 0.32.0 and 0.33.0 for a job whose body can't be read.
 
 Add a cooldown TTL to keep deduplicating for N seconds after deletion — useful for preventing rapid resubmission:
 

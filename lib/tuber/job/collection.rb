@@ -64,6 +64,46 @@ class Tuber
     alias_method :peek, :find
     alias_method :[], :find
 
+    # Deletes a job whatever its state, even one another worker has reserved
+    # (Tuber 0.34.0+). It's for a job that's stuck: its worker hangs but
+    # keeps touching it, or went away and left it in a session, so it won't
+    # go back to its queue for hours, and other jobs wait behind its +con:+
+    # and +idp:+ keys. #find(id).delete only deletes a job no one holds.
+    #
+    # The work isn't stopped. The worker isn't told, and finds out when it
+    # next touches, deletes, releases or buries the job, which raise
+    # Tuber::NotFoundError. Its +con:+ key is free at once, so another job
+    # with that key can start while the worker still runs this one. To stop
+    # the work, stop the worker.
+    #
+    # The work wasn't finished, so the job's +idp:+ key starts no cooldown,
+    # and a put with that key queues a new job. The job leaves its +grp:+
+    # groups, and the +aft:+ jobs waiting on one it was last in can run.
+    #
+    # It isn't sent again if the connection drops before the reply, as that
+    # one would be NOT_FOUND for a job the first cancelled: the error is
+    # raised instead.
+    #
+    # @param [Integer, String] id The job's id
+    # @return [Boolean] true, or false if there's no such job
+    # @raise [ArgumentError] +id+ isn't a job id. Nothing is sent.
+    # @raise [Tuber::UnknownCommandError] beanstalkd or a Tuber before 0.34.0
+    # @example
+    #   @tuber.jobs.cancel(42) # => true
+    #   @tuber.jobs.cancel(42) # => false, it's gone
+    #
+    # @api public
+    def cancel(id)
+      unless id.is_a?(Integer) ? id >= 0 : id.to_s.match?(/\A\d+\z/)
+        raise ArgumentError, "invalid job id: #{id.inspect[0, 100]}"
+      end
+
+      transmit("cancel #{id}")
+      true
+    rescue Tuber::NotFoundError
+      false
+    end
+
     # Extends the ttr of every job currently reserved by this connection.
     #
     # A single heartbeat for a whole +reserve_batch+ window: the server already
@@ -259,10 +299,10 @@ class Tuber
             unless @current_job.settled?
               held = @current_job.reserve_stats
               if held && !held.releases.nil?
-                releases, options = held.releases, {}
+                releases, options = releases_since_kick(held), {}
               else
                 stats = @current_job.stats
-                releases, options = stats.releases, { :pri => stats.pri }
+                releases, options = releases_since_kick(stats), { :pri => stats.pri }
               end
               if releases < processor[:max_retries]
                 @current_job.release(options.merge(:delay => release_delay))
@@ -294,13 +334,20 @@ class Tuber
 
     private
 
+    # How many times a job has been released since it was last kicked, from
+    # Tuber 0.34.0, so that a job kicked once its bug is fixed has all its
+    # retries again. From beanstalkd or an older Tuber, all its releases.
+    def releases_since_kick(stats)
+      stats.releases_since_kick || stats.releases
+    end
+
     # One touch of #keep_alive's. A lost connection may be back by the next.
     def keep_held_jobs
       lost = client.connection.touch_held
       return if lost.empty?
 
       log_warning("keep_alive lost #{lost.size == 1 ? 'job' : 'jobs'} #{lost.join(', ')}, so another worker may " \
-                  'run it too: its ttr ran out between touches, or the connection dropped')
+                  'run it too: its ttr ran out between touches, or the connection dropped. Or it was cancelled')
     rescue StandardError
       nil
     end

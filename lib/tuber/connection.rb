@@ -73,17 +73,17 @@ class Tuber
     # fate unknown: a re-sent put can insert a duplicate job, and a re-sent
     # delete/release/bury/touch acts on a job whose reservation died with
     # the old socket — the server answers NOT_FOUND for work that actually
-    # succeeded. For these verbs the connection is healed but the original
-    # error is re-raised so the caller decides. Everything else (reserve,
-    # watch, stats, peek, ...) converges to the same state on a re-send and
-    # keeps the transparent retry.
+    # succeeded, and so does a re-sent cancel. For these verbs the connection
+    # is healed but the original error is re-raised so the caller decides.
+    # Everything else (reserve, watch, stats, peek, ...) converges to the
+    # same state on a re-send and keeps the transparent retry.
     #
     # In a session the reservation outlives the socket, so the server can be
     # asked: one that still has the job reserved for this client never ran a
     # command that would have ended that, and it's sent again (see
     # #_with_retry).
     NON_IDEMPOTENT_COMMANDS = %w[put put-batch delete delete-batch release bury touch touch-all
-                                 kick kick-job kick-buried].freeze
+                                 kick kick-job kick-buried cancel].freeze
 
     # Commands answered with RESERVED lines. Before a socket's first one the
     # connection asks for the job's stats on them (see #_ask_for_reserve_meta).
@@ -254,6 +254,8 @@ class Tuber
           _remember_reserve_meta(response) if verb == 'reserve-meta'
           _reserved(response[:id]) if reserves
           _settled(job_id) if settles
+          # A job of its own that it cancelled, it no longer holds.
+          _settled(command[/\Acancel (\d+)/, 1]) if verb == 'cancel'
           response
         end
       end

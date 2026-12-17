@@ -352,6 +352,94 @@ describe Tuber::Jobs do
     end
   end # register!
 
+  describe "for #cancel" do
+    before do
+      cleanup_tubes!(['tube_cancel'])
+      @cancel = @beanstalk.tubes.find('tube_cancel')
+    end
+
+    it "should delete a job another client has reserved, which then can't settle it" do
+      require_cancel!
+      worker = Tuber.new(tuber_address)
+      worker.tubes.watch!('tube_cancel')
+      @cancel.put 'stuck'
+      job = worker.tubes.reserve(1)
+
+      assert_raises(Tuber::NotFoundError) { @jobs.find(job.id).delete }
+      assert_equal true, @jobs.cancel(job.id)
+      assert_nil @jobs.find(job.id)
+      assert_raises(Tuber::NotFoundError) { job.delete }
+    ensure
+      worker&.close
+    end
+
+    it "should be false for a job there's no such job, and take its id as a String" do
+      require_cancel!
+      id = @cancel.put('gone')[:id]
+      assert_kind_of String, id
+      assert_equal true, @jobs.cancel(id)
+      assert_equal false, @jobs.cancel(id)
+    end
+
+    it "should start no cooldown for the job's idp: key" do
+      require_cancel!
+      first = @cancel.put('keyed', :idp => ['cancel-key', 60])[:id]
+      assert_equal true, @jobs.cancel(first)
+      second = @cancel.put('keyed', :idp => ['cancel-key', 60])
+      refute_equal first, second[:id]
+      assert_nil second[:state], "it was a duplicate of the cancelled job"
+    end
+
+    it "should no longer hold a job of its own that it cancelled" do
+      require_cancel!
+      @beanstalk.tubes.watch!('tube_cancel')
+      @cancel.put 'own'
+      job = @beanstalk.tubes.reserve(1)
+      @jobs.cancel(job.id)
+      assert_empty @beanstalk.connection.touch_held, "keep_alive would say it lost the job"
+    end
+
+    it "should send nothing for an id that isn't one" do
+      sent = record_commands
+      [-1, nil, '', '1 2', "1\r\nflush-tube tube_cancel", 1.5, '0x1f'].each do |id|
+        assert_raises(ArgumentError) { @jobs.cancel(id) }
+      end
+      assert_empty sent
+    end
+
+    it "should not send it again when the connection drops before the answer" do
+      require_cancel!
+      id = @cancel.put('dropped')[:id]
+      # Counted as written to the socket: #transmit sends a command again
+      # itself, so a recorder of its calls sees one.
+      writes = 0
+      dropped = false
+      @beanstalk.connection.singleton_class.prepend(Module.new do
+        define_method(:_write) do |data, **options|
+          writes += 1 if data == "cancel #{id}\r\n"
+          super(data, **options)
+        end
+        define_method(:_read_line) do
+          if writes == 1 && !dropped
+            dropped = true
+            raise EOFError
+          end
+          super()
+        end
+      end)
+      assert_raises(Tuber::NotConnected, EOFError) { @jobs.cancel(id) }
+      assert dropped
+      assert_equal 1, writes
+      assert_nil @jobs.find(id), "the first one cancelled it"
+    end
+
+    it "should raise from a server without it" do
+      require_tuber!
+      skip "the server has cancel" if (@jobs.cancel(0) rescue nil) == false
+      assert_raises(Tuber::UnknownCommandError) { @jobs.cancel(1) }
+    end
+  end # for #cancel
+
   describe "for process!" do
     before do
       $foo = []
@@ -623,6 +711,35 @@ describe Tuber::Jobs do
     end
   end # process! round trips with the job's stats
 
+  describe "for process! with a job kicked after its retries ran out" do
+    it "should give it all its retries again" do
+      require_cancel! # releases-since-kick came with cancel, in Tuber 0.34.0
+      cleanup_tubes!(['tube_kicked', 'tube_kicked_stop'])
+      tries = []
+      @jobs.register('tube_kicked', :retry_on => [Timeout::Error], :max_retries => 2) do |job|
+        tries << job.id
+        raise Timeout::Error
+      end
+      @jobs.register('tube_kicked_stop') { |job| job.delete; raise Tuber::AbortProcessingError }
+      kicked = @beanstalk.tubes.find('tube_kicked')
+      stop = @beanstalk.tubes.find('tube_kicked_stop')
+
+      kicked.put 'kicked', :pri => 100
+      stop.put 'stop', :pri => 2**31 + 1
+      Timeout.timeout(10) { @jobs.process!(:release_delay => 0) }
+      assert_equal 3, tries.size
+      assert_equal 2, kicked.peek(:buried).stats.releases
+
+      kicked.kick(1)
+      stop.put 'stop', :pri => 2**31 + 1
+      Timeout.timeout(10) { @jobs.process!(:release_delay => 0) }
+
+      assert_equal 6, tries.size, "it was buried again the first time it failed"
+      stats = kicked.peek(:buried).stats
+      assert_equal [4, 2], [stats.releases, stats.releases_since_kick]
+    end
+  end # process! with a job kicked after its retries ran out
+
   describe "for process! with some of a job's stats" do
     it "should ask stats-job for a release count the server left out" do
       # tuber sends them all; a field missing would have been read as nil.
@@ -641,6 +758,31 @@ describe Tuber::Jobs do
       id = ids.first
       assert_equal ['reserve', "stats-job #{id}", "release #{id} 100 0"], commands_from_reserve(sent)
       assert_equal 1, trips.stats.current_jobs_ready
+    end
+
+    # A job kicked after it ran out of retries: 3 releases, none since.
+    def process_kicked_job(fields)
+      require_reserve_meta!
+      cleanup_tubes!(['tube_trips'])
+      trips = @beanstalk.tubes.find('tube_trips')
+      @jobs.register('tube_trips', :retry_on => [Timeout::Error], :max_retries => 3) do |_|
+        @jobs.stop!
+        raise Timeout::Error
+      end
+      Tuber::ReplyBody.stubs(:reserve_fields).returns({ 'tube' => 'tube_trips', 'pri' => 100 }.merge(fields))
+      trips.put "trips kicked", :pri => 100
+      @jobs.process!(:release_delay => 0)
+      trips.stats
+    end
+
+    it "should count the releases since the job's last kick" do
+      stats = process_kicked_job('releases' => 3, 'releases-since-kick' => 0)
+      assert_equal [1, 0], [stats.current_jobs_ready, stats.current_jobs_buried]
+    end
+
+    it "should count all its releases from a server that doesn't count those since a kick" do
+      stats = process_kicked_job('releases' => 3)
+      assert_equal [0, 1], [stats.current_jobs_ready, stats.current_jobs_buried]
     end
   end # process! with some of a job's stats
 
