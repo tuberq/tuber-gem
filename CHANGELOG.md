@@ -4,7 +4,7 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
-## Unreleased
+## 0.23.0 (December 17 2026)
 
 For Tuber 0.34.0: cancelling a stuck job, and `process!` giving a kicked job its
 retries again. And a fix for threads that share a client, which waited for each
