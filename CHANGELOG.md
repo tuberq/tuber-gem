@@ -4,6 +4,11 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
+## Unreleased
+
+* The repository is now [tuberq/tuber-ruby](https://github.com/tuberq/tuber-ruby), named for its language as clients in others join it. The gem is still `tuber`, and links to tuberq/tuber-gem go to the new name.
+* Connecting over `http://` or `https://` sends `User-Agent: tuber-ruby/<version>`, where it sent `tuber-gem/<version>`, to match tuber-rs's `tuber-rs/<version>`.
+
 ## 0.23.0 (December 17 2026)
 
 For Tuber 0.34.0: cancelling a stuck job, and `process!` giving a kicked job its

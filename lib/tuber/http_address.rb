@@ -70,7 +70,7 @@ class Tuber
                    "Host: #{host_header}\r\n" \
                    "Connection: Upgrade\r\n" \
                    "Upgrade: tuber\r\n" \
-                   "User-Agent: tuber-gem/#{VERSION}\r\n" \
+                   "User-Agent: tuber-ruby/#{VERSION}\r\n" \
                    "\r\n")
 
       # Binary, as what isn't valid text would make the matching below raise.

@@ -11,7 +11,7 @@ Gem::Specification.new do |gem|
   gem.email         = ["d@nmilne.com"]
   gem.description   = %q{The Ruby client for the Tuber job queue server: unique jobs, concurrency keys, job group pipelines, batch operations and weighted tubes. Also fully compatible with beanstalkd.}
   gem.summary       = %q{Ruby client for the Tuber job queue server.}
-  gem.homepage      = "https://github.com/tuberq/tuber-gem"
+  gem.homepage      = "https://github.com/tuberq/tuber-ruby"
   gem.license       = 'MIT'
 
   gem.required_ruby_version = '>= 2.7.0'
