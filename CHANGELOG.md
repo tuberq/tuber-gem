@@ -6,10 +6,12 @@ beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for refer
 
 ## Unreleased
 
-For Tuber 0.34.1: the ids of a group's buried jobs.
+For Tuber 0.34.1: the ids of a group's buried jobs. And the repository's new name.
 
 * `tubes.stats_group(name).buried_jobs` is an Array of the ids of the group's buried jobs, oldest bury first, for Tuber 0.34.1. It came back as the String `"[42, 57]"`, and `"[]"` for none, which is true in an `if`. Any list of numbers in a reply is now read this way, as maps of numbers are. Anything else in brackets stays text. [More](README.md#job-dependencies-tuber-only).
 * The README has two more of Tuber 0.34.1's `stats`: `total_jobs_created`, every job the server has ever created, which a restart with `-b` keeps where `total_jobs` starts again; and `current_groups_stuck`, the groups a buried job holds up. The gem passes them through as it does any field.
+* The repository is now [tuberq/tuber-ruby](https://github.com/tuberq/tuber-ruby), named for its language as clients in others join it. The gem is still `tuber`, and links to tuberq/tuber-gem go to the new name.
+* Connecting over `http://` or `https://` sends `User-Agent: tuber-ruby/<version>`, where it sent `tuber-gem/<version>`, to match tuber-rs's `tuber-rs/<version>`.
 
 ## 0.23.0 (December 17 2026)
 
