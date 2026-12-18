@@ -364,6 +364,19 @@ describe Tuber::Tubes do
     it "should raise NotFoundError for non-existent group" do
       assert_raises(Tuber::NotFoundError) { @beanstalk.tubes.stats_group("nonexistent_group_xyz") }
     end
+
+    it "should list the ids of the group's buried jobs, oldest bury first" do
+      require_buried_jobs!
+      group = "buried_jobs_#{Process.pid}_#{rand(1_000_000)}"
+      first, second = 2.times.map { @tube.put("group job", grp: group)[:id].to_i }
+
+      assert_equal [], @beanstalk.tubes.stats_group(group).buried_jobs
+
+      [second, first].each { |id| @beanstalk.tubes.reserve_job(id).bury }
+      stats = @beanstalk.tubes.stats_group(group)
+      assert_equal [second, first], stats.buried_jobs
+      assert_equal 2, stats.buried
+    end
   end # stats_group
 
   describe "for #list_groups" do

@@ -288,6 +288,26 @@ describe Tuber::ReplyBody do
       end
       assert_equal "{1: 2}", parse("stats-tube t", "---\nfuture: \"{1: 2}\"\n")['future']
     end
+
+    # tuber 0.34.1's buried-jobs: the ids of the group's buried jobs, oldest
+    # bury first.
+    it "reads a list of numbers as an Array, in the order it's sent" do
+      stats = parse("stats-group g", "---\nname: \"g\"\nburied: 2\nburied-jobs: [3, 1]\n")
+      assert_equal [3, 1], stats['buried-jobs']
+      assert_equal [42], parse("stats-group g", "---\nburied-jobs: [42]\n")['buried-jobs']
+      assert_equal [0.5, 30], parse("stats-tube t", "---\nfuture: [0.5, 30]\n")['future']
+    end
+
+    it "reads a list with nothing in it as []" do
+      assert_equal [], parse("stats-group g", "---\nburied-jobs: []\n")['buried-jobs']
+    end
+
+    it "keeps anything else in brackets as text" do
+      ["[", "[a, b]", "[1,2]", "[1, ]", "[[1]]", "[1] and on"].each do |text|
+        assert_equal text, parse("stats-group g", "---\nfuture: #{text}\n")['future']
+      end
+      assert_equal "[1, 2]", parse("stats-group g", "---\nfuture: \"[1, 2]\"\n")['future']
+    end
   end
 
   describe "for stats-rate and list-rates" do

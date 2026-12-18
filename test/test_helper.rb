@@ -239,6 +239,22 @@ class MiniTest::Unit::TestCase
     skip "requires Tuber 0.34.0" unless $tuber_cancel
   end
 
+  # Skips the current test unless stats-group names a group's buried jobs,
+  # in buried-jobs. It came in Tuber 0.34.1 with stats' current-groups-stuck,
+  # which says so from one stats.
+  def require_buried_jobs!
+    require_tuber!
+    if $tuber_buried_jobs.nil?
+      client = Tuber.new(tuber_address)
+      begin
+        $tuber_buried_jobs = client.connection.transmit('stats')[:body].key?('current-groups-stuck')
+      ensure
+        client.close
+      end
+    end
+    skip "requires Tuber 0.34.1" unless $tuber_buried_jobs
+  end
+
   # What a bury with a reason sends: without it as well, to a server that
   # refuses one.
   def bury_commands(id, pri, reason)
