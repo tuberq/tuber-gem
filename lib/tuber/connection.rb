@@ -98,6 +98,76 @@ class Tuber
     # Tuber::Cons#set and Tuber::Rates#set).
     KEY_SET_STATES = %w[CON_SET CON_CHANGED RATE_SET RATE_CHANGED].freeze
 
+    # The replies other than a refusal (UnexpectedResponse::ERROR_STATES) that
+    # each command can have, by its verb, from tuber's docs/protocol.md:
+    # beanstalkd's are among them. Any other reply is a MalformedReply, as a
+    # put answered with a word no reply to it starts with mustn't be reported
+    # as a job put. A verb not here, sent with #transmit by a caller who knows
+    # a newer server's commands, can have any.
+    REPLIES = {
+      # BURIED <id>: beanstalkd, out of memory to queue the job
+      'put' => %w[INSERTED BURIED],
+      # Each job's line in its reply (see #_put_batch_chunk)
+      'put-batch' => %w[INSERTED],
+      'use' => %w[USING],
+      'reserve' => %w[RESERVED],
+      'reserve-with-timeout' => %w[RESERVED],
+      'reserve-job' => %w[RESERVED],
+      'delete' => %w[DELETED],
+      'cancel' => %w[CANCELLED],
+      'release' => %w[RELEASED BURIED],
+      'bury' => %w[BURIED],
+      'touch' => %w[TOUCHED],
+      'touch-all' => %w[TOUCHED_ALL],
+      'watch' => %w[WATCHING],
+      'ignore' => %w[WATCHING],
+      # USING <mode> up to tuber 0.30.0
+      'reserve-mode' => %w[RESERVE_MODE USING],
+      'reserve-meta' => %w[RESERVE_META],
+      'session' => %w[SESSION],
+      'con-set' => %w[CON_SET CON_CHANGED],
+      'rate-set' => %w[RATE_SET RATE_CHANGED],
+      'kick' => %w[KICKED],
+      'kick-buried' => %w[KICKED],
+      'kick-job' => %w[KICKED],
+      'pause-tube' => %w[PAUSED],
+      'flush-tube' => %w[FLUSHED],
+      'flush-buried' => %w[FLUSHED],
+      'list-tube-used' => %w[USING],
+      'drain' => %w[DRAINING],
+      'undrain' => %w[NOT_DRAINING],
+      'schedule-begin' => %w[SYNCING],
+      'schedule-put' => %w[STAGED],
+      'schedule-commit' => %w[SYNCED],
+      'schedule-abort' => %w[ABORTED NOT_SYNCING],
+    }.merge(
+      %w[peek peek-ready peek-delayed peek-buried peek-reserved].to_h { |verb| [verb, %w[FOUND]] },
+      %w[stats stats-job stats-tube stats-group stats-idp stats-con stats-rate stats-schedule
+         list-tubes list-tubes-watched list-reserved list-jobs list-groups list-cons list-rates
+         list-schedules].to_h { |verb| [verb, %w[OK]] }
+    ).freeze
+
+    # How many of the words after a reply's first are numbers, by the first:
+    # those it must have, then those it may. A put's BURIED has the job's id
+    # and a release's none, and kick's KICKED has a count and kick-job's
+    # none. The words after those aren't looked at, so a field a later tuber
+    # adds isn't malformed: INSERTED gained the job's state, then its pri.
+    REPLY_NUMBERS = {
+      'INSERTED' => [1, 0],
+      'RESERVED' => [2, 0],
+      'FOUND' => [2, 0],
+      'OK' => [1, 0],
+      'WATCHING' => [1, 0],
+      'FLUSHED' => [1, 0],
+      'TOUCHED_ALL' => [1, 0],
+      'BURIED' => [0, 1],
+      'KICKED' => [0, 1],
+    }.freeze
+
+    # Commands with a body after their line. No other has a line break in
+    # it: the rest would be read as a command of its own.
+    BODY_COMMANDS = %w[put put-batch schedule-put].freeze
+
     # Most jobs or ids a batch command takes on a server that doesn't report
     # its own limit in stats: every Tuber with reserve-batch and delete-batch
     # refuses more than 1000.
@@ -220,6 +290,11 @@ class Tuber
     # @param [Hash{String => String, Number}>] options Retained for compatibility
     # @param [String] command Beanstalkd command
     # @return [Array<Hash{String => String, Number}>] Beanstalkd command response
+    # @raise [Tuber::UnexpectedResponse] The server refused it
+    # @raise [Tuber::MalformedReply] A reply the command can't have (see
+    #   REPLIES). What it did is unknown.
+    # @raise [ArgumentError] A line break in a command without a body. Nothing
+    #   is sent.
     # @example
     #   @conn = Tuber::Connection.new
     #   @conn.transmit('bury 123')
@@ -230,6 +305,10 @@ class Tuber
       # command's encoding would make the matching below raise.
       command = command.to_s.b
       verb = command[/\A\S+/]
+      if !BODY_COMMANDS.include?(verb) && command.match?(/[\r\n]/)
+        raise ArgumentError, "refusing to send #{command.inspect[0, 100]}: " \
+                             "a line break would end it early, and the rest would run as a command of its own"
+      end
       retransmit = !NON_IDEMPOTENT_COMMANDS.include?(verb)
       settles = SETTLING_COMMANDS.include?(verb)
       job_id = command[/\A\S+ (\d+)/, 1] if settles || verb == 'touch'
@@ -345,16 +424,13 @@ class Tuber
           _prepare_to_reserve
           _write(cmd + "\r\n", read_timeout: _read_timeout_for(cmd))
 
-          header = _read_line.chomp
-          status, actual_count_str = header.split(/\s/, 2)
-
-          raise UnexpectedResponse.from_status(status, cmd) unless status == "RESERVED_BATCH"
+          _, count = _expect_reply!(cmd, _read_line.chomp, 'RESERVED_BATCH', 1)
 
           # Every job is read off the socket before any is parsed: a parser
           # that raises partway would leave the rest of the reply unread, to
           # be read as the replies to later commands.
-          frames = Array.new(actual_count_str.to_i) do
-            _, job_id, bytes_str, *fields = _read_line.chomp.split(/\s/)
+          frames = Array.new(count.to_i) do
+            _, job_id, bytes_str, *fields = _expect_reply!(cmd, _read_line.chomp, 'RESERVED', 2)
             [job_id, _read_body(bytes_str.to_i, cmd), fields]
           end
           jobs = frames.map do |job_id, body, fields|
@@ -490,7 +566,7 @@ class Tuber
         next unless refusal
 
         status = refusal[/\A\S*/]
-        raise _put_batch_error(status, cmd) unless status == 'DRAINING'
+        raise UnexpectedResponse.from_status(status, cmd) unless status == 'DRAINING'
 
         # A server that answers DRAINING took none of the chunk's jobs: the
         # ones before the refusal can only be idp: duplicates. Wait and resend
@@ -538,7 +614,8 @@ class Tuber
     #
     # @param [String] command A command whose success reply is `OK <bytes>`
     # @return [String] The reply body (the YAML document), without its CRLF
-    # @raise [Tuber::UnexpectedResponse] Any other reply, e.g. NotFoundError
+    # @raise [Tuber::UnexpectedResponse] A refusal, e.g. NotFoundError
+    # @raise [Tuber::MalformedReply] Any other reply
     #
     def transmit_raw(command)
       _with_retry do
@@ -546,8 +623,7 @@ class Tuber
           _raise_not_connected! unless connection
 
           _write(command + "\r\n")
-          status, bytes = _read_line.chomp.split(/\s/, 2)
-          raise UnexpectedResponse.from_status(status, command) unless status == 'OK'
+          _, bytes = _expect_reply!(command, _read_line.chomp, 'OK', 1)
 
           _read_body(bytes.to_i, command).force_encoding(Encoding::UTF_8)
         end
@@ -787,6 +863,8 @@ class Tuber
     #   `status`, `id`, `body`, and for a RESERVED line with the job's stats
     #   after its byte count, `reserve_stats`
     # @raise [Tuber::UnexpectedResponse] Response from beanstalk command was an error status
+    # @raise [Tuber::MalformedReply] A reply +cmd+ can't have (see
+    #   #_check_reply!). The socket is dropped.
     # @example
     #  parse_response("delete 56", "DELETED 56\nFOO")
     #   # => { :body => "FOO", :status => "DELETED", :id => 56 }
@@ -799,6 +877,7 @@ class Tuber
         return { status: status }
       end
       raise UnexpectedResponse.from_status(status, cmd) if UnexpectedResponse::ERROR_STATES.include?(status)
+      _check_reply!(cmd, res, body_values)
       body = nil
       if status == 'FLUSHED'
         return { status: status, id: body_values[1] }
@@ -938,9 +1017,9 @@ class Tuber
     end
 
     # Reads one line of a reply. Every line goes through here, since what comes
-    # back isn't always one, and a first word that isn't a known error is taken
-    # for success: a put would be reported as done that no queue ever had.
-    # Callers hold the mutex.
+    # back isn't always one: an HTTP port's answer is named as that, with what
+    # to do, before anything takes it for a reply it can't read (see
+    # MalformedReply). Callers hold the mutex.
     #
     # @return [String] The line with its CRLF
     # @raise [EOFError] The connection closed partway through the line, or
@@ -964,6 +1043,46 @@ class Tuber
       instead = host ? "give it as http://#{host}:#{port}" : "give the queue's own"
       _raise_not_connected!(UnexpectedResponse.new(line[/\S+/], nil,
         "it answered #{line.chomp.inspect}: that's an HTTP port's address, so #{instead}"))
+    end
+
+    # Raises a MalformedReply for a reply +cmd+ can't have: a first word not in
+    # its REPLIES, or one whose REPLY_NUMBERS aren't numbers. Callers hold the
+    # mutex.
+    #
+    # @param [String] line The reply's line
+    # @param [Array<String>] words Its words
+    def _check_reply!(cmd, line, words)
+      allowed = REPLIES[cmd[/\A\S*/]]
+      must, may = REPLY_NUMBERS[words[0]]
+      return if (allowed.nil? || allowed.include?(words[0])) &&
+                (must.nil? || (words.size > must && words[1, must + may].all? { |w| w.match?(/\A\d+\z/) }))
+
+      _malformed!(cmd, line)
+    end
+
+    # The words of +line+, a reply to +cmd+ read outside #parse_response,
+    # which must be +want+ with +numbers+ numbers after it. Callers hold the
+    # mutex.
+    #
+    # @return [Array<String>]
+    # @raise [Tuber::UnexpectedResponse] A refusal
+    # @raise [Tuber::MalformedReply] Anything else
+    def _expect_reply!(cmd, line, want, numbers)
+      words = line.split(/\s/)
+      if words[0] == want && words.size > numbers && words[1, numbers].all? { |w| w.match?(/\A\d+\z/) }
+        return words
+      end
+      raise UnexpectedResponse.from_status(words[0], cmd) if UnexpectedResponse::ERROR_STATES.include?(words[0])
+
+      _malformed!(cmd, line)
+    end
+
+    # Drops the socket and raises a MalformedReply for +line+: where a reply
+    # that couldn't be read ends, and the next starts, can't be known.
+    # Callers hold the mutex.
+    def _malformed!(cmd, line)
+      _drop_socket
+      raise MalformedReply.new(line, cmd)
     end
 
     # Reads a reply's body of +bytes+ and the CRLF after it. Callers hold the
@@ -1156,10 +1275,7 @@ class Tuber
           cmd = "delete-batch #{ids.join(' ')}"
           _write(cmd + "\r\n")
 
-          res = _read_line.chomp
-          status, deleted, not_found = res.split(/\s/)
-
-          raise UnexpectedResponse.from_status(status, cmd) unless status == "DELETED_BATCH"
+          _, deleted, not_found = _expect_reply!(cmd, _read_line.chomp, 'DELETED_BATCH', 2)
 
           _settled(*ids)
           { deleted: deleted.to_i, not_found: not_found.to_i }
@@ -1229,6 +1345,8 @@ class Tuber
     #   (nil when every job got in). nil instead, sending nothing, when the
     #   socket isn't the one +limits+ were read on: it may reach a server
     #   that has no put-batch.
+    # @raise [Tuber::MalformedReply] A reply it can't have: how many of the
+    #   chunk's jobs got in is unknown
     def _put_batch_chunk(chunk, limits)
       _with_retry(retransmit: false) do
         @mutex.synchronize do
@@ -1243,45 +1361,35 @@ class Tuber
 
           header = _read_line.chomp
           status, count = header.split(' ', 2)
-          # A reply other than INSERTED_BATCH refuses the whole chunk: a
+          # A refusal instead of INSERTED_BATCH refuses the whole chunk: a
           # BAD_FORMAT or JOB_TOO_BIG frame, or in strict mode an
           # INTERNAL_ERROR for a failed fsync or WAL write, which takes every
           # job in the chunk back. (An INTERNAL_ERROR inside INSERTED_BATCH is
           # one job's, the jobs before it standing.)
-          return [cmd, [], header] unless status == 'INSERTED_BATCH'
+          unless status == 'INSERTED_BATCH'
+            return [cmd, [], header] if UnexpectedResponse::ERROR_STATES.include?(status)
+
+            _malformed!(cmd, header)
+          end
 
           count = Integer(count.to_s, exception: false)
-          unless count && count.between?(1, chunk.size)
-            # The lines that follow can't be told apart from later replies, so
-            # this socket is done with. Not #close: the next command reconnects.
-            _drop_socket
-            raise UnexpectedResponse.new(status, cmd, "put-batch of #{chunk.size} jobs was answered #{header.inspect}")
-          end
+          # The lines that follow can't be told apart from later replies, so
+          # this socket is done with. Not #close: the next command reconnects.
+          _malformed!(cmd, header) unless count && count.between?(1, chunk.size)
 
           # One line per job tried. Every line but the last is INSERTED: the
           # server stops at the first refusal. The last can be a refusal even
           # when count is the chunk's size, so its status decides, not count.
           lines = Array.new(count) { _read_line.chomp }
           refusal = lines.pop unless lines.last.start_with?('INSERTED ')
+          _malformed!(cmd, refusal) if refusal && !UnexpectedResponse::ERROR_STATES.include?(refusal[/\A\S*/])
           accepted = lines.map do |line|
-            unless line.start_with?('INSERTED ')
-              raise UnexpectedResponse.new(line[/\A\S*/], cmd, "put-batch reply has #{line.inspect} before its last line")
-            end
+            _malformed!(cmd, line) unless line.start_with?('INSERTED ')
             parse_response(cmd, line)
           end
           [cmd, accepted, refusal]
         end
       end
-    end
-
-    # The error a put would raise for +status+, for a refusal inside a
-    # put-batch reply or of the whole chunk.
-    #
-    # @return [Tuber::UnexpectedResponse]
-    def _put_batch_error(status, cmd)
-      return UnexpectedResponse.from_status(status, cmd) if UnexpectedResponse::ERROR_STATES.include?(status)
-
-      UnexpectedResponse.new(status, cmd)
     end
 
     # Wrapper method for capturing certain failures and retry the payload block
@@ -1803,15 +1911,19 @@ class Tuber
     # '...' is closed!" hides whether the server refused, timed out, or never
     # resolved — which is exactly what you want to know during an outage.
     #
-    # Only the two callers that are genuinely inside a rescue pass a cause.
-    # Defaulting to +$!+ would be wrong: a command issued from inside someone
-    # else's rescue block would name whatever they were handling.
+    # Only callers that have the error pass a cause: those inside a rescue,
+    # and #_read_line, whose error is one it makes. Defaulting to +$!+ for the
+    # message would be wrong: a command issued from inside someone else's
+    # rescue block would name whatever they were handling.
     #
     # @param [Exception, nil] cause The error that stopped the connect
     # @raise [Tuber::NotConnected] Beanstalkd is no longer connected
     def _raise_not_connected!(cause = nil)
       message = "Connection to beanstalk '#{_server_name}' is closed!"
       message += " (#{cause.class}: #{cause.message})" if cause && !cause.is_a?(Tuber::NotConnected)
+      # Given, as Ruby sets one only inside a rescue.
+      raise Tuber::NotConnected, message, cause: cause if cause
+
       raise Tuber::NotConnected, message
     end
 

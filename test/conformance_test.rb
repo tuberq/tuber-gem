@@ -329,6 +329,7 @@ module Conformance
         else ['connection-lost']
         end
       when Tuber::UnexpectedResponse then ['reply', error.status.to_s.split.first]
+      when Tuber::MalformedReply then ['malformed']
       when ArgumentError, Tuber::InvalidTubeName then ['refused-locally']
       when EOFError, IOError, SystemCallError then ['connection-lost']
       else ["#{error.class}: #{error.message}"]

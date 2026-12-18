@@ -30,7 +30,76 @@ describe Tuber::Tubes do
     it "should raise for invalid tube name" do
       assert_raises(Tuber::InvalidTubeName) { @beanstalk.tubes.use('; ') }
     end
+
+    it "should take a name of every character tuber allows" do
+      @beanstalk.tubes.use('a-+/;.$_()Z9')
+      assert_equal 'a-+/;.$_()Z9', @beanstalk.tubes.used.name
+    end
   end # use
+
+  # A name with a space or a CRLF would end it early, and the rest would run
+  # as an argument, or as a command of its own: `use jobs\r\nflush-tube
+  # default` emptied the default tube. So would any other name, a group's or
+  # a job's id, in a command without a body.
+  describe "for a name that would break the command line" do
+    before do
+      @beanstalk = Tuber.new(tuber_address)
+      @tubes = @beanstalk.tubes
+    end
+
+    breaking = ["jobs\r\nflush-tube default", "jobs default", "jobs\n", "a\tb", "a\x00b"]
+
+    it "refuses it as a tube to use, watch or ignore, sending nothing" do
+      breaking.each do |name|
+        assert_sends_nothing do
+          assert_raises(Tuber::InvalidTubeName, name) { @tubes.use(name) }
+          assert_raises(Tuber::InvalidTubeName, name) { @tubes.watch(name) }
+          assert_raises(Tuber::InvalidTubeName, name) { @tubes.watch!(name) }
+          assert_raises(Tuber::InvalidTubeName, name) { @tubes.ignore(name) }
+        end
+      end
+      assert_equal 'default', @tubes.used.name
+      assert_equal %w[default], @tubes.watched.map(&:name)
+    end
+
+    it "sends none of the tubes to watch or ignore when one is refused" do
+      assert_sends_nothing do
+        assert_raises(Tuber::InvalidTubeName) { @tubes.watch('good', 'bad one') }
+        assert_raises(Tuber::InvalidTubeName) { @tubes.ignore('default', 'bad one') }
+      end
+      assert_equal %w[default], @tubes.watched.map(&:name)
+    end
+
+    it "refuses it in a tube's own commands, sending nothing" do
+      tube = @tubes["jobs\r\nflush-tube default"]
+      @beanstalk.connection.batch_limits # a put's first asks for the server's stats
+      assert_sends_nothing do
+        [-> { tube.stats }, -> { tube.pause(1) }, -> { tube.flush }, -> { tube.flush_buried },
+         -> { tube.kick_buried(1) }, -> { tube.list_buried }, -> { tube.stats_idp('a') },
+         -> { tube.put('x') }, -> { tube.put_batch([['x']]) }, -> { tube.peek(:ready) },
+         -> { tube.kick(1) }, -> { tube.reserve(0) }, -> { tube.clear }].each do |command|
+          assert_raises(Tuber::InvalidTubeName) { command.call }
+        end
+      end
+    end
+
+    it "refuses it as a group, sending nothing" do
+      assert_sends_nothing do
+        assert_raises(ArgumentError) { @tubes.stats_group("batch-1\r\nflush-tube default") }
+        assert_raises(ArgumentError) { @tubes.stats_group("batch 1") }
+      end
+    end
+
+    it "refuses a line break in any command without a body, sending nothing" do
+      assert_sends_nothing do
+        ["peek 1\r\nflush-tube default", "stats\r\n", "reserve-with-timeout 1\nflush-tube default"].each do |command|
+          err = assert_raises(ArgumentError, command) { @beanstalk.connection.transmit(command) }
+          assert_match(/a line break would end it early/, err.message)
+        end
+        assert_raises(ArgumentError) { @beanstalk.jobs.find("1\r\nflush-tube default") }
+      end
+    end
+  end # a name that would break the command line
 
   describe "for #watch & #watched" do
     before do

@@ -130,13 +130,15 @@ class Tuber
     #
     # @param [String] group The group name
     # @return [Tuber::StatStruct] Struct of group stats
+    # @raise [ArgumentError] +group+ isn't a name tuber would take. Nothing
+    #   is sent.
     # @example
     #   @client.tubes.stats_group('batch-1')
     #     # => #<StatStruct name="batch-1" ready=5 reserved=0 delayed=0 buried=0 waiting_jobs=0>
     #
     # @api public
     def stats_group(group)
-      res = transmit("stats-group #{group}")
+      res = transmit("stats-group #{Tube.key(:group, group)}")
       StatStruct.from_hash(res[:body])
     end
 
@@ -215,12 +217,14 @@ class Tuber
     # Add specified beanstalkd tubes as watched.
     #
     # @param [*String] names Name of tubes to watch
-    # @raise [Tuber::InvalidTubeName] Tube to watch was invalid.
+    # @raise [Tuber::InvalidTubeName] Tube to watch was invalid. One tuber
+    #   wouldn't take is refused before any is sent.
     # @example
     #   @client.tubes.watch('foo', 'bar')
     #
     # @api public
     def watch(*names, weight: nil)
+      names = names.map { |t| Tube.tube_name(t) }
       names.each do |t|
         cmd = weight ? "watch #{t} #{weight}" : "watch #{t}"
         transmit cmd
@@ -239,7 +243,8 @@ class Tuber
     #
     # @api public
     def watch!(*names)
-      old_tubes = watched.map(&:name) - names.map(&:to_s)
+      names = names.map { |t| Tube.tube_name(t) }
+      old_tubes = watched.map(&:name) - names
       watch(*names)
       ignore(*old_tubes)
     end
@@ -247,11 +252,13 @@ class Tuber
     # Ignores specified beanstalkd tubes.
     #
     # @param [*String] names Name of tubes to ignore
+    # @raise [Tuber::InvalidTubeName] One tuber wouldn't take. None is sent.
     # @example
     #   @client.tubes.ignore('foo', 'bar')
     #
     # @api public
     def ignore(*names)
+      names = names.map { |t| Tube.tube_name(t) }
       names.each do |w|
         transmit "ignore #{w}"
         client.connection.remove_from_watched(w)
@@ -261,13 +268,16 @@ class Tuber
     # Set specified tube as used.
     #
     # @param [String] tube Tube to be used.
+    # @raise [Tuber::InvalidTubeName] One tuber wouldn't take, before it's
+    #   sent, or one it refused
     # @example
     #  @conn.tubes.use("some-tube")
     #
     def use(tube)
+      name = Tube.tube_name(tube)
       client.connection.hold_tube do
         # The connection records it as last used.
-        transmit("use #{tube}") unless last_used == tube.to_s
+        transmit("use #{name}") unless last_used == name
       end
       tube
     rescue BadFormatError

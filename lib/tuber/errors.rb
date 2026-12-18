@@ -29,6 +29,35 @@ class Tuber
     end
   end
 
+  # A reply the client couldn't read: one the command can't have, as a word
+  # no reply to it starts with, or something that isn't a number where the
+  # reply has one (INSERTED one). It isn't a success, and not a refusal
+  # either: what the command did is unknown, as when the connection drops
+  # before the reply, so a put may have stored its job. The client can't
+  # tell where the next reply starts, so it drops the socket, and the next
+  # command reconnects.
+  #
+  # @example
+  #   rescue Tuber::MalformedReply => e
+  #     e.reply # => "STORED 1"
+  #     e.cmd   # => "put 0 0 60 5"
+  class MalformedReply < IOError
+    # @!attribute reply
+    #   @return [String] the reply's line, without its CRLF
+    # @!attribute cmd
+    #   @return [String] the command's line, without its body
+    attr_reader :reply, :cmd
+
+    # @param [String] reply The reply's line
+    # @param [String] cmd The command, which can have its body after its line
+    def initialize(reply, cmd)
+      @reply = reply.to_s.chomp
+      @cmd = cmd.to_s[/\A[^\r\n]*/]
+      super("#{@cmd.inspect} was answered #{@reply.inspect}, which isn't a reply it can have: " \
+            "what it did is unknown")
+    end
+  end
+
   # Another client has taken over this connection's session, which had the same
   # ID. The connection starts a new one and sends the command again, as it
   # wasn't run, so no caller sees this (see Tuber::Session).
@@ -36,7 +65,9 @@ class Tuber
   # @api private
   class SessionTaken < IOError; end
 
-  # Raises when the tube name specified is invalid.
+  # Raises when the tube name specified is invalid: before anything is sent,
+  # for one that isn't up to 200 bytes of letters, digits and - + / ; . $ _
+  # ( ) not starting with -, or when the server refuses it.
   class InvalidTubeName < RuntimeError; end
   # Raises when a job has not been reserved properly.
   class JobNotReserved < RuntimeError; end
