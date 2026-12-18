@@ -7,11 +7,11 @@ class Tuber
   # `key: value` lines (stats, stats-job, stats-tube, stats-group, stats-con,
   # stats-rate, stats-idp) or `- item` lines (list-tubes, list-tubes-watched,
   # list-cons, list-rates, list-groups, list-jobs, list-reserved), after a
-  # `---` line. A few of
-  # stats-tube's values, from tuber 0.25.0, are maps of numbers, such as
-  # `{0.5: 9, 30: 38}`. Also reads the `key=value` words tuber puts on a
-  # RESERVED line (see .reserve_fields) and a con-set or rate-set reply (see
-  # .words).
+  # `---` line. A few of stats-tube's values, from tuber 0.25.0, are maps of
+  # numbers, such as `{0.5: 9, 30: 38}`, and stats-group's buried-jobs, from
+  # tuber 0.34.1, is a list of them, such as `[42, 57]`. Also reads the
+  # `key=value` words tuber puts on a RESERVED line (see .reserve_fields) and
+  # a con-set or rate-set reply (see .words).
   #
   # A YAML loader guesses each bare value's type, so a key `12345` came back
   # an Integer, `yes` came back true and `2026-12-09` raised. This reads each
@@ -48,10 +48,12 @@ class Tuber
     NUMBER = /-?\d+(?:\.\d+)?/
     # A map of numbers, as `{}` or `{0.5: 9, 30: 38}`.
     MAP = /\A\{(?:#{NUMBER}: #{NUMBER}(?:, #{NUMBER}: #{NUMBER})*)?\}\z/
+    # A list of numbers, as `[]` or `[42, 57]`.
+    LIST = /\A\[(?:#{NUMBER}(?:, #{NUMBER})*)?\]\z/
 
     # @param [String] command The command the body answers, e.g. "stats-job 5"
     # @param [String] body The reply body
-    # @return [Hash{String => String, Integer, Float, Boolean, Hash, nil}, Array<String>]
+    # @return [Hash{String => String, Integer, Float, Boolean, Hash, Array, nil}, Array<String>]
     #   A Hash for `key: value` lines, an Array of Strings for `- item` lines
     # @example
     #   ReplyBody.parse("stats-job 5", "---\nid: 5\nidempotency-key: 2026-12-09\n")
@@ -142,9 +144,11 @@ class Tuber
     # One `key: value` value, by how the server writes it. A map of numbers
     # is a Hash in the order sent, its keys and values each an Integer or a
     # Float as they're written: `{0.5: 9, 30: 38}` is { 0.5 => 9, 30 => 38 }.
+    # A list of numbers is an Array, in the order sent: `[42, 57]` is
+    # [42, 57], and `[]` is [].
     #
     # @param [String] value The value as sent, without surrounding spaces
-    # @return [String, Integer, Float, Boolean, Hash{Numeric => Numeric}, nil]
+    # @return [String, Integer, Float, Boolean, Hash{Numeric => Numeric}, Array<Numeric>, nil]
     def self.value(value)
       case value
       when INTEGER then value.to_i
@@ -152,6 +156,7 @@ class Tuber
       when 'true' then true
       when 'false' then false
       when MAP then value[1..-2].split(', ').to_h { |pair| pair.split(': ').map { |n| self.value(n) } }
+      when LIST then value[1..-2].split(', ').map { |n| self.value(n) }
       else text(value)
       end
     end

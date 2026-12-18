@@ -752,7 +752,13 @@ To find why an after-job isn't running, list the unfinished groups (Tuber 0.23.0
 stats = @tuber.tubes.stats_group("import")
 stats.waiting_jobs  # => 1, after-jobs held until the group finishes
 stats.buried        # => 1, what's holding it up
+stats.buried_jobs   # => [42], their ids, oldest bury first (Tuber 0.34.1+)
 ```
+
+`buried_jobs` names at most 50, and is `[]` when none are buried. Kick or delete
+them to let the group finish. To know when to look, `@tuber.stats.current_groups_stuck`
+counts the groups with a buried job and after-jobs waiting (Tuber 0.34.1+): alert
+when it's above 0.
 
 ### Unique Jobs / Idempotency (Tuber only)
 
@@ -1119,6 +1125,17 @@ covers spec syntax, daylight saving, catch-up and monitoring.
 @tuber.stats                            # server-wide stats
 @tuber.tubes['some-tube'].stats         # tube stats
 @tuber.jobs[some_job_id].stats          # job stats
+```
+
+To count jobs, `total_jobs` starts again at each restart, and counts the jobs a
+restart replays from the WAL as well as new puts. `total_jobs_created` (Tuber
+0.34.1+) is every job the server has ever created: the newest job's id, which
+with `-b` a restart keeps. From beanstalkd or an older Tuber
+`@tuber.stats[:total_jobs_created]` is nil.
+
+```ruby
+@tuber.stats.total_jobs          # => 3, since the last restart
+@tuber.stats.total_jobs_created  # => 1_284_113, ever
 ```
 
 #### How long jobs wait and run (Tuber 0.25.0+)
