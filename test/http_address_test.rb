@@ -87,7 +87,7 @@ describe 'Tuber::Connection over HTTP' do
       it "asks to upgrade to tuber" do
         @beanstalk = Tuber.new(@address)
         assert_equal ["GET /tuber HTTP/1.1\r\nHost: localhost:#{@proxy.port}\r\nConnection: Upgrade\r\n" \
-                      "Upgrade: tuber\r\nUser-Agent: tuber-gem/#{Tuber::VERSION}\r\n\r\n"], @proxy.requests
+                      "Upgrade: tuber\r\nUser-Agent: tuber-ruby/#{Tuber::VERSION}\r\n\r\n"], @proxy.requests
       end
 
       it "leaves what arrives right behind the switch to the protocol" do
