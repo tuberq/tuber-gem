@@ -306,7 +306,7 @@ describe "Tuber::Tube#put_batch sending put-batch" do
 
   it "drops the socket on a count it can't read past, and reconnects on the next command" do
     replies "INSERTED_BATCH 5"
-    err = assert_raises(Tuber::UnexpectedResponse) { @tube.put_batch([["a"], ["b"]]) }
+    err = assert_raises(Tuber::MalformedReply) { @tube.put_batch([["a"], ["b"]]) }
     assert_equal [[], 2], [err.inserted, err.in_doubt] # the reply didn't say
     assert_nil @conn.connection
 

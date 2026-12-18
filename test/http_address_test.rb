@@ -15,6 +15,8 @@ describe Tuber::HttpAddress do
       'https://q/client1/tuber?a' => ['q', 'https://q:443/client1/tuber?a'],
       'http://[::1]'              => ['::1', 'http://[::1]:80/tuber'],
       'http://[::1]:8080/a'       => ['::1', 'http://[::1]:8080/a'],
+      # The path's, not a user's: a proxy may route on it.
+      'http://q/a@b/tuber'        => ['q', 'http://q:80/a@b/tuber'],
     }.each do |given, (host, url)|
       address = Tuber::HttpAddress.new(given)
       assert_equal [host, url], [address.host, address.to_s]
@@ -24,7 +26,8 @@ describe Tuber::HttpAddress do
 
   it "refuses one that can't work" do
     ['http://', 'http:///tuber', 'http://:8080', 'http://q:', 'http://q:0', 'http://q:65536',
-     'http://q:http', 'http://::1', 'http://user:secret@q', 'http://q?tube=a', 'http://q#a',
+     'http://q:http', 'http://::1', 'http://user:secret@q', 'http://@q', 'http://user@q/a@b',
+     'http://q?tube=a', 'http://q#a',
      'http://q/a#b', 'http://q/a b', "http://q/a\r\nX-Evil: 1", "http://q\n", "https://q\u{e9}"].each do |given|
       err = assert_raises(ArgumentError, given) { Tuber::HttpAddress.new(given) }
       assert_match(/\Aexpected http|\Aa user or password/, err.message, given)

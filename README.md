@@ -190,6 +190,10 @@ queue.example.com {
   that's starting, is tried again as a refused connection is (below). A `401`, a
   `403`, a bad certificate, or tuber's queue port given as `http://` isn't, as
   trying again won't change it.
+- **The other way round**, an `--http-port` given as `host:port` raises
+  `Tuber::NotConnected` saying to give it as `http://`. Its `cause` is a
+  `Tuber::UnexpectedResponse` whose `status` is `"HTTP/1.1"`, so a caller can tell
+  it from a connection that dropped.
 - **`read_timeout` and `write_timeout`** work over `https://` from Ruby 3.4, or on
   3.2 and 3.3 with version 3.3 or newer of the `openssl` gem.
 
@@ -395,6 +399,12 @@ Tubes are named work queues. Jobs are `put` into the used tube and `reserve`d fr
 
 Each client manages two separate concerns: **use**/**using** controls where `put` places jobs, and **watch**/**watching** controls where `reserve` takes jobs from. These are fully orthogonal.
 
+A tube's name is up to 200 bytes of letters, digits and `- + / ; . $ _ ( )`, not
+starting with `-`, as for beanstalkd and Tuber. `use`, `watch`, `ignore` and a
+tube's own commands raise `Tuber::InvalidTubeName` before sending anything for a
+name outside that, so a name built from user input can't break the command line:
+sent, `"jobs\r\nflush-tube default"` would empty the default tube.
+
 ### Jobs
 
 A job has a body (string) and metadata. The typical lifecycle:
@@ -429,6 +439,14 @@ Their keys are up to 200 bytes of letters, digits and `- + / ; . $ _ ( )`, not
 starting with `-`. `put` raises `ArgumentError` before sending anything for a
 key outside that, or for a `pri`, `delay` or `ttr` that isn't a whole number, so
 a key built from user input can't break the command line.
+
+A reply the command can't have raises `Tuber::MalformedReply`: a word no reply
+to it starts with, such as a put answered `STORED 1`, or one that isn't a number
+where the reply has one, as in `INSERTED one`. It isn't a success, and it isn't
+a refusal either: what the command did is unknown, as when the connection drops
+before the reply, so the put may have stored its job. Where the next reply starts
+can't be known, so the connection drops the socket, and the next command
+reconnects. `e.reply` and `e.cmd` have the two lines.
 
 #### Inserting many jobs
 

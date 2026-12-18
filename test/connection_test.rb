@@ -361,7 +361,7 @@ describe Tuber::Connection do
     end
 
     it "should support dashes in response" do
-      res = @bc.transmit "use foo-bar\r\n"
+      res = @bc.transmit "use foo-bar"
       assert_equal 'USING', res[:status]
       assert_equal 'foo-bar', res[:id]
     end
@@ -386,14 +386,14 @@ describe Tuber::Connection do
         raises(EOFError.new).then.
         returns("USING foo\n")
 
-      res = @bc.transmit "use foo\r\n"
+      res = @bc.transmit "use foo"
       assert_equal 'USING', res[:status]
     end
 
     it "should not retransmit delete after a connection failure" do
       TCPSocket.any_instance.expects(:readline).times(1).raises(EOFError.new)
 
-      assert_raises(EOFError) { @bc.transmit "delete 56\r\n" }
+      assert_raises(EOFError) { @bc.transmit "delete 56" }
     end
 
     it "should not retransmit put after a connection failure" do
@@ -414,7 +414,7 @@ describe Tuber::Connection do
         end
       end)
 
-      assert_raises(EOFError) { @bc.transmit "delete 56\r\n" }
+      assert_raises(EOFError) { @bc.transmit "delete 56" }
 
       # The reconnect still happened, so the next command works.
       res = @bc.transmit "use foo"
@@ -427,7 +427,7 @@ describe Tuber::Connection do
       TCPSocket.any_instance.expects(:readline).times(3).
         raises(Tuber::UnexpectedResponse.from_status("DRAINING", "delete 56"))
 
-      assert_raises(Tuber::DrainingError) { @bc.transmit "delete 56\r\n" }
+      assert_raises(Tuber::DrainingError) { @bc.transmit "delete 56" }
     end
 
     it "reconnects on the next command after giving up on a draining server" do
@@ -461,7 +461,7 @@ describe Tuber::Connection do
       TCPSocket.stubs(:new).times(3).raises(Errno::ECONNREFUSED.new)
       TCPSocket.any_instance.stubs(:readline).times(1).raises(EOFError.new)
 
-      assert_raises(Tuber::NotConnected) { @bc.transmit "delete 56\r\n" }
+      assert_raises(Tuber::NotConnected) { @bc.transmit "delete 56" }
     end
 
     it "tubes_watched are restored after reconnect" do
@@ -914,9 +914,9 @@ describe Tuber::Connection do
     end
   end # NotConnected messages
 
-  # What comes back isn't always a reply. A first word the connection doesn't
-  # know is taken for success, so these used to be too: a put to tuber's HTTP
-  # port was reported as done, and the job was gone.
+  # What comes back isn't always a reply. A first word the connection didn't
+  # know was taken for success, so these used to be too: a put to tuber's
+  # HTTP port was reported as done, and the job was gone.
   describe 'for an answer that is not a reply' do
     # Answers the first line of each connection with +answer+ and closes it,
     # as tuber's HTTP port does a command. Returns its address.
@@ -965,6 +965,9 @@ describe Tuber::Connection do
           assert err.message.start_with?("Connection to beanstalk '#{@client.connection.address}' is closed!"), err.message
           assert_includes err.message, '"HTTP/1.1 400 Bad Request"'
           assert_includes err.message, "give it as http://#{@client.connection.address}"
+          # So a caller can tell it from a connection that dropped.
+          assert_kind_of Tuber::UnexpectedResponse, err.cause
+          assert_equal 'HTTP/1.1', err.cause.status
         end
       end
     end
@@ -982,6 +985,111 @@ describe Tuber::Connection do
       assert_match(/partway through a reply/, err.message)
     end
   end # not a reply
+
+  # A reply that isn't one the command can have is no success: above all a
+  # put's, as one reported as done that no queue has is a job lost without a
+  # word. Nor is it a refusal: what the command did is unknown.
+  describe 'for a reply the command can\'t have' do
+    before do
+      @clients = []
+    end
+
+    after do
+      @clients.each(&:close)
+    end
+
+    # A server's batch limits, as its stats would have them.
+    def limits(**changes)
+      { max_put_batch: 1000, max_put_batch_bytes: nil, max_reserve_batch: 1000,
+        max_delete_batch: 1000, max_job_size: nil, put_tube: false }.merge(changes)
+    end
+
+    # A connection whose every reply is +line+, and whose writes go nowhere.
+    def answering(line, limits = self.limits)
+      client = Tuber.new(tuber_address)
+      @clients << client
+      conn = client.connection
+      conn.stubs(:_read_batch_limits).returns(limits)
+      conn.connection.stubs(:write)
+      conn.connection.stubs(:readline).returns("#{line}\r\n")
+      conn
+    end
+
+    it "raises MalformedReply for a put answered with a word no reply to it has, and drops the socket" do
+      ['STORED 1', 'USING default', 'OK 5', 'FOUND 1 5', 'NOT_DRAINING', 'HTTP2 400', ''].each do |line|
+        conn = answering(line)
+        err = assert_raises(Tuber::MalformedReply, line) { conn.transmit("put 0 0 60 5\r\nhello") }
+        assert_equal [line, 'put 0 0 60 5'], [err.reply, err.cmd]
+        assert_match(/isn't a reply it can have: what it did is unknown/, err.message)
+        assert_nil conn.connection, line
+      end
+    end
+
+    it "raises MalformedReply for a reply whose number isn't one" do
+      {
+        'put 0 0 60 5\r\nhello' => ['INSERTED', 'INSERTED one', 'INSERTED -1', 'INSERTED 1.5', 'BURIED x'],
+        'peek 1' => ['FOUND 1', 'FOUND one 5', 'FOUND 1 five'],
+        'stats' => ['OK', 'OK many'],
+        'watch a' => ['WATCHING', 'WATCHING two'],
+        'kick 5' => ['KICKED some'],
+        'flush-tube a' => ['FLUSHED'],
+        'touch-all' => ['TOUCHED_ALL'],
+      }.each do |command, lines|
+        lines.each do |line|
+          assert_raises(Tuber::MalformedReply, "#{command}: #{line}") { answering(line).transmit(command) }
+        end
+      end
+    end
+
+    it "takes each of a command's own replies, and a field a later tuber adds" do
+      {
+        'put 0 0 60 5\r\nhello' => ['INSERTED 7', 'INSERTED 7 DELETED', 'INSERTED 7 READY 10', 'INSERTED 7 READY 10 more', 'BURIED 7'],
+        'release 7 0 0' => ['RELEASED', 'BURIED'],
+        'kick 5' => ['KICKED 3'],
+        'kick-job 7' => ['KICKED'],
+        'reserve-mode weighted' => ['RESERVE_MODE weighted', 'USING weighted'],
+        'list-tube-used' => ['USING default'],
+        'undrain' => ['NOT_DRAINING'],
+      }.each do |command, lines|
+        lines.each do |line|
+          assert_equal line[/\A\S+/], answering(line).transmit(command)[:status], "#{command}: #{line}"
+        end
+      end
+    end
+
+    it "raises a refusal as itself, and keeps the socket" do
+      conn = answering('JOB_TOO_BIG')
+      assert_raises(Tuber::JobTooBigError) { conn.transmit("put 0 0 60 5\r\nhello") }
+      refute_nil conn.connection
+    end
+
+    it "takes any reply to a command it doesn't know, as a newer server's may be" do
+      assert_equal 'FROBNICATED', answering('FROBNICATED 3').transmit('frobnicate')[:status]
+    end
+
+    it "reconnects on the next command" do
+      conn = answering('STORED 1')
+      assert_raises(Tuber::MalformedReply) { conn.transmit("put 0 0 60 5\r\nhello") }
+
+      assert_equal 'USING', conn.transmit('list-tube-used')[:status]
+    end
+
+    it "counts a put whose reply couldn't be read as in doubt, where there's no put-batch" do
+      conn = answering('STORED 1', limits(max_put_batch: nil))
+      err = assert_raises(Tuber::MalformedReply) { conn.put_batch('default', [['0 0 60 1', 'a'], ['0 0 60 1', 'b']]) {} }
+      assert_kind_of Tuber::PutBatchFailure, err
+      assert_equal [[], 1], [err.inserted, err.in_doubt]
+    end
+
+    it "raises MalformedReply for a batch reply it can't read" do
+      assert_raises(Tuber::MalformedReply) { answering('RESERVED_BATCH some').reserve_batch(2) }
+      assert_raises(Tuber::MalformedReply) { answering('RESERVED 1 5').reserve_batch(2) }
+      assert_raises(Tuber::MalformedReply) { answering('DELETED_BATCH one 0').delete_batch([1]) }
+      assert_raises(Tuber::MalformedReply) { answering('DELETED 1').delete_batch([1]) }
+      assert_raises(Tuber::MalformedReply) { answering('OK many').transmit_raw('list-schedules') }
+      assert_raises(Tuber::MalformedReply) { answering('SCHEDULES 5').transmit_raw('list-schedules') }
+    end
+  end # a reply the command can't have
 
   describe 'for a unix: address' do
     before do

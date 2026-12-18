@@ -227,6 +227,23 @@ class Tuber
                            "digits and - + / ; . $ _ ( ), not starting with -"
     end
 
+    # A tube's name as it goes into a command, checked as a key is: tube names
+    # follow the same rules. One with a space or a CRLF would end the name
+    # early, and the rest would run as an argument, or a command of its own:
+    # `use jobs\r\nflush-tube default` empties the default tube.
+    #
+    # @param [String, Symbol] value
+    # @return [String]
+    # @raise [Tuber::InvalidTubeName] It isn't a name tuber would take
+    # @api private
+    def self.tube_name(value)
+      text = value.to_s
+      return text if text.bytesize <= MAX_KEY_BYTES && text.b.match?(KEY)
+
+      raise InvalidTubeName, "Tube cannot be named #{text.inspect[0, 100]}: up to #{MAX_KEY_BYTES} bytes of " \
+                             "letters, digits and - + / ; . $ _ ( ), not starting with -"
+    end
+
     # An idp: tag: a key, a [key, ttl] pair, or [key, :until_reserved]. The
     # last can be a String too, as from a config file, spelt either way.
     #
@@ -349,7 +366,7 @@ class Tuber
     #
     # @api public
     def kick_buried(count = 1, before: nil, reason: nil)
-      command = "kick-buried #{name} #{Tube.number(:count, count)}"
+      command = "kick-buried #{Tube.tube_name(name)} #{Tube.number(:count, count)}"
       command += " before=#{Tube.time(:before, before)}" if before
       command += " reason=#{Job.reason(reason)}" if reason
       transmit(command)[:id].to_i
@@ -382,7 +399,7 @@ class Tuber
     #
     # @api public
     def list_buried(limit: nil, after: nil, reason: nil)
-      command = "list-jobs #{name} buried"
+      command = "list-jobs #{Tube.tube_name(name)} buried"
       command += " limit=#{Tube.number(:limit, limit)}" if limit
       command += " after=#{Tube.time(:after, after)}" if after
       command += " reason=#{Job.reason(reason)}" if reason
@@ -412,7 +429,7 @@ class Tuber
     #
     # @api public
     def stats
-      res = transmit("stats-tube #{name}")
+      res = transmit("stats-tube #{Tube.tube_name(name)}")
       StatStruct.from_hash(res[:body], RENAMED_STATS)
     end
 
@@ -445,7 +462,7 @@ class Tuber
     #
     # @api public
     def stats_idp(key)
-      StatStruct.from_hash(transmit("stats-idp #{name} #{Tube.key(:idp, key)}")[:body])
+      StatStruct.from_hash(transmit("stats-idp #{Tube.tube_name(name)} #{Tube.key(:idp, key)}")[:body])
     rescue Tuber::NotFoundError
       nil
     end
@@ -459,7 +476,7 @@ class Tuber
     #
     # @api public
     def pause(delay)
-      transmit("pause-tube #{name} #{delay}")
+      transmit("pause-tube #{Tube.tube_name(name)} #{delay}")
     end
 
     # Atomically deletes all jobs from the tube.
@@ -470,7 +487,7 @@ class Tuber
     #
     # @api public
     def flush
-      res = transmit("flush-tube #{name}")
+      res = transmit("flush-tube #{Tube.tube_name(name)}")
       res[:id].to_i
     end
 
@@ -483,7 +500,7 @@ class Tuber
     #
     # @api public
     def flush_buried
-      res = transmit("flush-buried #{name}")
+      res = transmit("flush-buried #{Tube.tube_name(name)}")
       res[:id].to_i
     end
 

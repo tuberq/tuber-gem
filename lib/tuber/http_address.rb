@@ -35,7 +35,9 @@ class Tuber
     # @param [String] address http[s]://host[:port][/path]
     # @raise [ArgumentError] It isn't that
     def initialize(address)
-      if address.include?('@')
+      # An @ before the path is a user or password's. One in the path is the
+      # path's: RFC 3986 allows it, and a proxy may route on it.
+      if address[%r{\A[^/]*//([^/?#]*)}, 1]&.include?('@')
         raise ArgumentError, "a user or password in the address isn't sent, so leave it out"
       end
 
